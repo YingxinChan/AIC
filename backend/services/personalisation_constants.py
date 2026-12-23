@@ -18,3 +18,20 @@ class EnvironmentPreference(str, Enum):
     INDOOR = "indoor"
     BALANCED = "balanced"
     OUTDOOR = "outdoor"
+
+
+CATEGORY_SCHEMA = {
+    "description": "Interest categories that describe this activity itself. Use [] if none apply.",
+    "type": "array",
+    "items": {"type": "string", "enum": [interest.value for interest in Interest]},
+}
+
+
+def activity_categories(value: object) -> list[str] | None:
+    """Malformed or absent classification is unknown. An empty list is a valid classification."""
+    if not isinstance(value, list):
+        return None
+    try:
+        return list(dict.fromkeys(Interest(item).value for item in value))
+    except (ValueError, TypeError):
+        return None

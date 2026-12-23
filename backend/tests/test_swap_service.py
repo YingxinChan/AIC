@@ -228,3 +228,28 @@ def test_revert_activity_sets_revert_audit_fields():
     assert activity.revert_score == score_trace
     assert (activity.lat, activity.lng) == (51.5073, -0.1657)
     assert activity.type == "outdoor"
+
+
+def test_personalised_replacement_and_reversion(monkeypatch):
+    from schemas.personalisation import Preferences
+
+    claude = _mock_claude(monkeypatch, alternate={
+        "name": "Gallery", "location": "High St", "lat": 51.5, "lng": -0.1,
+        "type": "indoor", "categories": ["art_museums", "art_museums"],
+    })
+    activity = _activity(original_categories=["nature_parks"])
+    alternate = asyncio.run(swap_service.find_alternative_activity(
+        activity, _trip(), "Heavy rain", exclude_names=["Museum"],
+        preferences=Preferences(interests=["art_museums"], environment_preference="outdoor"),
+    ))
+    request = claude.messages.create.call_args.kwargs
+    prompt = request["messages"][0]["content"]
+    assert "art galleries and museums" in prompt and "favor outdoor" in prompt
+    assert "Heavy rain" in prompt and "Museum" in prompt
+    assert "Choose indoor if the problem is weather generally" in request["system"]
+    asyncio.run(swap_service.apply_swap(AsyncMock(), activity, alternate, "Heavy rain"))
+    assert activity.original_categories == ["nature_parks"]
+    assert activity.alternate_categories == ["art_museums"]
+    asyncio.run(swap_service.revert_activity(AsyncMock(), activity))
+    assert activity.original_categories == ["nature_parks"]
+    assert activity.alternate_categories is None

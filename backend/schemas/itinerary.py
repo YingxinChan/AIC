@@ -12,6 +12,8 @@ class ActivityOut(BaseModel):
     lat: float
     lng: float
     is_swapped: bool
+    original_categories: list[str] | None = None
+    alternate_categories: list[str] | None = None
     alternate_name: str
     alternate_location: str
     swap_reason: str

@@ -2,6 +2,7 @@ from sqlalchemy import func
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from models.trip import Trip
 from models.user_preference import UserPreference
 from schemas.personalisation import Preferences, TripPreferences
 from services.trips_service import get_owned_trip
@@ -28,8 +29,13 @@ async def update_profile(db: AsyncSession, user_id: int, prefs: Preferences) -> 
 
 async def get_trip_preferences(db: AsyncSession, trip_id: int, user_id: int) -> TripPreferences:
     trip = await get_owned_trip(db, trip_id, user_id)
+    return await resolve_trip_preferences(db, trip)
+
+
+async def resolve_trip_preferences(db: AsyncSession, trip: Trip) -> TripPreferences:
+    """Resolve preferences for an already loaded, authorized trip."""
     if trip.preferences is None:
-        return TripPreferences(trip_preferences=None, effective_preferences=await get_profile(db, user_id))
+        return TripPreferences(trip_preferences=None, effective_preferences=await get_profile(db, trip.user_id))
     override = Preferences.model_validate(trip.preferences)
     return TripPreferences(trip_preferences=override, effective_preferences=override)
 

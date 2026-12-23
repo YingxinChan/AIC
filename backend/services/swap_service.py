@@ -7,12 +7,16 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from core.config import settings
 from models.activity import Activity
 from models.trip import Trip
+from schemas.personalisation import Preferences
+from services.personalisation_constants import CATEGORY_SCHEMA, activity_categories
+from services.personalisation_prompt import build_preference_prompt
 
 MODEL = "claude-haiku-4-5"
 
 ALTERNATE_ACTIVITY_SCHEMA = {
     "type": "object",
     "properties": {
+        "categories": CATEGORY_SCHEMA,
         "name": {"type": "string"},
         "location": {"type": "string"},
         "lat": {"type": "number"},
@@ -23,13 +27,14 @@ ALTERNATE_ACTIVITY_SCHEMA = {
         # system prompt below), not assumed to always be indoor.
         "type": {"type": "string", "enum": ["indoor", "outdoor"]},
     },
-    "required": ["name", "location", "lat", "lng", "type"],
+    "required": ["name", "location", "lat", "lng", "type", "categories"],
     "additionalProperties": False,
 }
 
 
 async def find_alternative_activity(
-    activity: Activity, trip: Trip, reason: str, exclude_names: list[str] = ()
+    activity: Activity, trip: Trip, reason: str, exclude_names: list[str] = (),
+    *, preferences: Preferences | None = None,
 ) -> dict:
     """Ask Claude for one real alternative to replace a weather-affected activity.
 
@@ -66,6 +71,11 @@ async def find_alternative_activity(
             f' The rest of this trip already includes: {", ".join(other_activities)}. '
             f'Do not suggest any of those — pick something different.'
         )
+
+    if preferences is not None:
+        guidance = build_preference_prompt(preferences)
+        if guidance:
+            content += " " + guidance
 
     client = anthropic.AsyncAnthropic(api_key=settings.anthropic_api_key, timeout=30.0)
     response = await client.messages.create(
@@ -105,6 +115,7 @@ async def apply_swap(
     reason: str,
     score_trace: dict | None = None,
 ) -> None:
+    activity.alternate_categories = activity_categories(alternate.get("categories"))
     activity.is_swapped = True
     activity.alternate_name = alternate["name"]
     activity.alternate_location = alternate["location"]
@@ -151,6 +162,7 @@ async def revert_activity(
     weather_rules.should_revert()'s dominant_metric/score_trace, kept for
     the same auditability reason apply_swap() keeps swap_reason/
     swap_score_trace."""
+    activity.alternate_categories = None
     activity.is_swapped = False
     activity.alternate_name = ""
     activity.alternate_location = ""
