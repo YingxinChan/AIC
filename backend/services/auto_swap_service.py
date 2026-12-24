@@ -6,6 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from models.activity import Activity
 from models.trip import Trip
 from services import geocoding_service, swap_service
+from services.personalisation_service import resolve_trip_preferences
 from services.time_slot import parse_time_slot
 from services.weather_rules import (
     ADVISORY_THRESHOLD,
@@ -134,6 +135,7 @@ async def run_auto_swap(db: AsyncSession) -> dict:
     tips = []
     reverted = []
     for trip in trips:
+        preferences = None
         print(f"[auto_swap] trip {trip.id} ({trip.destination})...", flush=True)
         if trip.lat == 0.0 and trip.lng == 0.0:
             coords = geocoding_service.geocode(trip.destination)
@@ -335,8 +337,10 @@ async def run_auto_swap(db: AsyncSession) -> dict:
                     original_location = activity.location
 
                     print(f"[auto_swap] trip {trip.id} activity {activity.id}: asking Claude for an alternative...", flush=True)
+                    if preferences is None:
+                        preferences = (await resolve_trip_preferences(db, trip)).effective_preferences
                     alternate = await swap_service.find_alternative_activity(
-                        activity, trip, reason, exclude_names=list(planned_names)
+                        activity, trip, reason, exclude_names=list(planned_names), preferences=preferences
                     )
                     print(f"[auto_swap] trip {trip.id} activity {activity.id}: got alternative", flush=True)
                     await swap_service.apply_swap(

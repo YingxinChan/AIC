@@ -76,12 +76,12 @@ async def create_trip(
 
 
 async def get_trip(db: AsyncSession, trip_id: int, user_id: int) -> dict:
-    trip = await _get_owned_trip(db, trip_id, user_id)
+    trip = await get_owned_trip(db, trip_id, user_id)
     return _trip_dict(trip)
 
 
 async def delete_trip(db: AsyncSession, trip_id: int, user_id: int) -> None:
-    trip = await _get_owned_trip(db, trip_id, user_id)
+    trip = await get_owned_trip(db, trip_id, user_id)
     await db.delete(trip)
     await db.commit()
 
@@ -99,7 +99,7 @@ async def select_flight(
     if leg not in VALID_LEGS:
         raise HTTPException(status_code=400, detail=f"leg must be one of {VALID_LEGS}")
 
-    trip = await _get_owned_trip(db, trip_id, user_id)
+    trip = await get_owned_trip(db, trip_id, user_id)
     setattr(trip, f"{leg}_flight_number", flight_number)
     setattr(trip, f"{leg}_airline", airline)
     setattr(trip, f"{leg}_time", time)
@@ -119,7 +119,7 @@ async def update_trip_details(
     hotel_lat: float | None = None,
     hotel_lng: float | None = None,
 ) -> dict:
-    trip = await _get_owned_trip(db, trip_id, user_id)
+    trip = await get_owned_trip(db, trip_id, user_id)
 
     # Validate the resulting range, not just whichever field is being patched
     # — a partial patch (e.g. only start_date) can otherwise push it past the
@@ -148,7 +148,7 @@ async def update_trip_details(
     return _trip_dict(trip)
 
 
-async def _get_owned_trip(db: AsyncSession, trip_id: int, user_id: int) -> Trip:
+async def get_owned_trip(db: AsyncSession, trip_id: int, user_id: int) -> Trip:
     result = await db.execute(
         select(Trip).where(Trip.id == trip_id, Trip.user_id == user_id)
     )

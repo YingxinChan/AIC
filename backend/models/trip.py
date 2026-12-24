@@ -1,5 +1,5 @@
 from datetime import datetime, date
-from sqlalchemy import String, Date, DateTime, Float, ForeignKey
+from sqlalchemy import JSON, String, Date, DateTime, Float, ForeignKey
 from sqlalchemy.orm import Mapped, mapped_column
 from models.base import Base
 
@@ -34,3 +34,4 @@ class Trip(Base):
     # or a trip saved before this field existed does not.
     hotel_lat: Mapped[float | None] = mapped_column(Float, nullable=True)
     hotel_lng: Mapped[float | None] = mapped_column(Float, nullable=True)
+    preferences: Mapped[dict | None] = mapped_column(JSON(none_as_null=True))

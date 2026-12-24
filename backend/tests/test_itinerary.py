@@ -1232,6 +1232,8 @@ def test_update_activity_does_not_reset_swap_state_when_name_location_resubmitte
         async with _TestSessionLocal() as db:
             result = await db.execute(select(Activity).where(Activity.id == activity_id))
             activity = result.scalar_one()
+            activity.original_categories = ["history_culture"]
+            activity.alternate_categories = ["art_museums"]
             activity.is_swapped = True
             activity.alternate_name = "Science Museum"
             activity.alternate_location = "Exhibition Road"
@@ -1253,6 +1255,9 @@ def test_update_activity_does_not_reset_swap_state_when_name_location_resubmitte
     )
     assert activity["time_slot"] == "14:00 - 16:00"
     assert activity["is_swapped"] is True
+    assert activity["name"] == "British Museum"
+    assert activity["original_categories"] == ["history_culture"]
+    assert activity["alternate_categories"] == ["art_museums"]
     assert activity["alternate_name"] == "Science Museum"
     assert activity["swap_reason"] == "Heavy rain expected (80% chance)"
 
@@ -1424,3 +1429,26 @@ def test_delete_activity_last_one_returns_not_generated(auth_client, monkeypatch
     response = auth_client.delete(f"/api/trips/{trip_id}/itinerary/activities/{activity.id}")
     assert response.status_code == 200
     assert response.json()["status"] == "not_generated"
+
+
+def test_generate_uses_trip_override_and_persists_categories(auth_client, monkeypatch):
+    monkeypatch.setattr("services.geocoding_service.geocode", lambda destination: None)
+    monkeypatch.setattr("services.itinerary_service.get_weather_prediction", lambda *args: [])
+    trip_id = _create_trip(auth_client)
+    url = f"/api/trips/{trip_id}"
+    auth_client.put("/api/preferences", json={"interests": ["nightlife"]})
+    auth_client.put(url + "/preferences", json={"interests": ["food_drink"]})
+    claude = _mock_claude(monkeypatch, {"days": [{"activities": [
+        {"name": "Market", "type": "indoor", "location": "Market Hall", "time_slot": "11:00",
+         "categories": ["food_drink", "shopping", "food_drink"]},
+        {"name": "Walk", "type": "outdoor", "location": "River", "time_slot": "14:00",
+         "categories": "invalid"},
+    ]}]})
+    result = auth_client.post(url + "/itinerary/generate").json()
+    prompt = claude.messages.create.call_args.kwargs["messages"][0]["content"]
+    assert "local food and drink" in prompt and "nightlife" not in prompt
+    market, walk = result["days"][0]["activities"]
+    assert market["original_categories"] == ["food_drink", "shopping"]
+    assert market["alternate_categories"] is None and walk["original_categories"] is None
+    edited = auth_client.patch(url + f"/itinerary/activities/{market['id']}", json={"name": "Bookshop"})
+    assert edited.json()["days"][0]["activities"][0]["original_categories"] is None

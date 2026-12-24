@@ -33,6 +33,7 @@ import { splitTimeSlot } from '../../lib/timeSlot'
 import { getForecast, getHourlyForecast } from '../weather/weatherApi'
 import { getPendingReview, clearPendingReview } from '../../lib/pendingReview'
 import { findDestinationImage } from './destinationImages'
+import { categoryLabel } from '../preferences/preferences'
 import TripSidebar from './TripSidebar'
 import { useWeatherInfoModal } from './useWeatherInfoModal'
 import { useActivityEditing } from './useActivityEditing'
@@ -1952,6 +1953,7 @@ export default function ItineraryPage() {
               >
                 {itineraryDay.activities.map((activity, index) => {
                   const isLast = index === itineraryDay.activities.length - 1
+                  const categories = categoryLabel(activity)
                   const [startTime] = splitTimeSlot(activity.time_slot)
                   return (
                   <motion.li
@@ -2046,6 +2048,7 @@ export default function ItineraryPage() {
                           <p className="text-sm text-ink-muted">{activity.description}</p>
                         </>
                       )}
+                      {categories && <p className="mt-2 text-xs text-ink-muted">{categories}</p>}
                     </div>
                   </motion.li>
                   )

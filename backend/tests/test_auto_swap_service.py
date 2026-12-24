@@ -119,7 +119,11 @@ def test_auto_swap_swaps_outdoor_activity_on_rainy_day(auth_client, monkeypatch)
     activity_id = _add_activity(trip_id, "outdoor")
     _mock_weather(monkeypatch)
     _mock_hourly_weather(monkeypatch)
-    _mock_find_alternative(monkeypatch)
+    auth_client.put("/api/preferences", json={"interests": ["art_museums"]})
+    finder = _mock_find_alternative(monkeypatch, {
+        "name": "British Museum", "location": "Great Russell St",
+        "lat": 51.5194, "lng": -0.1270, "type": "indoor", "categories": ["art_museums"],
+    })
 
     swapped = _run_auto_swap()["swapped"]
     our_swaps = [s for s in swapped if s["trip_id"] == trip_id]
@@ -129,6 +133,10 @@ def test_auto_swap_swaps_outdoor_activity_on_rainy_day(auth_client, monkeypatch)
     assert "80.0" in our_swaps[0]["reason"]
 
     activity = _get_activity(activity_id)
+    request = next(call for call in finder.await_args_list if call.args[0].id == activity_id)
+    assert request.kwargs["preferences"].interests == ["art_museums"]
+    assert activity.alternate_categories == ["art_museums"]
+    assert activity.original_categories is None
     assert activity.is_swapped is True
     assert activity.alternate_name == "British Museum"
     assert activity.alternate_location == "Great Russell St"

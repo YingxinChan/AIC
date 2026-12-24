@@ -19,6 +19,10 @@ vi.mock('../auth/useAuth', () => ({
   }),
 }))
 
+vi.mock('../preferences/preferencesApi', () => ({
+  getProfile: () => Promise.resolve({ interests: [], environment_preference: 'balanced' }),
+}))
+
 vi.mock('../trips/tripsApi', () => ({
   getTrips: vi.fn(() =>
     Promise.resolve([
