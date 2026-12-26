@@ -7,8 +7,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from core.config import settings
 from models.activity import Activity
 from models.trip import Trip
+from services import swap_history
 
 MODEL = "claude-haiku-4-5"
+
+# Claude suggestions per activity per cycle: the weather check's own plus the
+# user's "Suggest another" requests.
+MAX_SWAP_ATTEMPTS = 3
 
 ALTERNATE_ACTIVITY_SCHEMA = {
     "type": "object",
@@ -28,8 +33,31 @@ ALTERNATE_ACTIVITY_SCHEMA = {
 }
 
 
+# Extra system-prompt text for "Suggest another", appended AFTER the base prompt
+# below — it only adds "not these", it doesn't replace or loosen anything. The
+# venue must still be reasonably close to the original activity, fit the same
+# time slot, be real and be in the destination, with indoor/outdoor chosen for
+# the weather exactly as before. Asking for a different *kind* of place (not
+# just a different name) is what stops a retry being a near-duplicate of the
+# first answer, e.g. a second gallery on the same street.
+DECLINED_GUIDANCE = (
+    " The traveler has already been shown the venues listed as declined in the "
+    "request and did not want them. Every requirement above still applies "
+    "unchanged — the venue must still be a real place reasonably close to the "
+    "original activity's location, suitable for the same time slot, and in the "
+    "same city. It just must not be any declined venue, and should be a "
+    "different kind of place or experience from them rather than a near-"
+    "duplicate (for example, if a declined option was a gallery, offer a "
+    "different type of attraction nearby). Keep the type field honest: it "
+    "describes the venue itself (museums, galleries, theatres and cafés are "
+    "indoor; parks, viewpoints and walks are outdoor), and the earlier rule "
+    "about choosing indoor for general weather problems still holds."
+)
+
+
 async def find_alternative_activity(
-    activity: Activity, trip: Trip, reason: str, exclude_names: list[str] = ()
+    activity: Activity, trip: Trip, reason: str, exclude_names: list[str] = (),
+    declined_names: list[str] = (),
 ) -> dict:
     """Ask Claude for one real alternative to replace a weather-affected activity.
 
@@ -45,6 +73,11 @@ async def find_alternative_activity(
     `exclude_names` should list every other activity already planned elsewhere in
     the trip (including past alternate names from earlier swaps) so Claude doesn't
     suggest something the traveler is already doing on a different day.
+
+    `declined_names` is set only for "Suggest another": the venues this traveler
+    has already been offered for this activity. They are named in the request as
+    declined and DECLINED_GUIDANCE is appended to the system prompt. Leave it
+    empty for the weather check's own first suggestion, whose prompt is unchanged.
 
     Shares the model/schema/structured-output pattern used by
     itinerary_service.generate_itinerary, just scoped to a single activity.
@@ -65,6 +98,13 @@ async def find_alternative_activity(
         content += (
             f' The rest of this trip already includes: {", ".join(other_activities)}. '
             f'Do not suggest any of those — pick something different.'
+        )
+
+    declined = [n for n in declined_names if n and n != activity.name]
+    if declined:
+        content += (
+            f' The traveler was already offered and declined: {", ".join(declined)}. '
+            f'Suggest a different venue that still meets every requirement above.'
         )
 
     client = anthropic.AsyncAnthropic(api_key=settings.anthropic_api_key, timeout=30.0)
@@ -90,6 +130,7 @@ async def find_alternative_activity(
             f"and not any location mentioned elsewhere in these instructions. Also "
             f"state whether the venue you suggested is indoor or outdoor, matching "
             f"whichever you actually picked above — not always indoor."
+            + (DECLINED_GUIDANCE if declined else "")
         ),
         messages=[{"role": "user", "content": content}],
         output_config={"format": {"type": "json_schema", "schema": ALTERNATE_ACTIVITY_SCHEMA}},
@@ -98,25 +139,57 @@ async def find_alternative_activity(
     return json.loads(text)
 
 
-async def apply_swap(
+async def suggest_swap(
     db: AsyncSession,
     activity: Activity,
     alternate: dict,
     reason: str,
     score_trace: dict | None = None,
+    *,
+    trip: Trip | None = None,
+    source: str = "auto",
+    rule_id: str = "",
 ) -> None:
-    activity.is_swapped = True
+    """Record Claude's alternative as a *pending* suggestion — the itinerary
+    itself (is_swapped, lat/lng/type) is untouched until the user accepts
+    via accept_swap(). The alternate's pin/type are held in alternate_lat/
+    lng/type so accept_swap() can apply them without another Claude call.
+
+    With `trip`, the attempt is also written to the swap_suggestions history
+    (same transaction); `source` is "auto" for the weather check's own
+    suggestion, "user" for a "Suggest another"."""
+    activity.swap_attempts = (activity.swap_attempts or 0) + 1
+    activity.swap_status = "pending"
+    activity.swap_resolved_at = None
     activity.alternate_name = alternate["name"]
     activity.alternate_location = alternate["location"]
+    activity.alternate_lat = alternate["lat"]
+    activity.alternate_lng = alternate["lng"]
+    activity.alternate_type = alternate["type"]
     activity.swap_reason = reason
     # The per-metric scores (see weather_rules.score_activity()) that
-    # actually triggered this swap — None for a rain-caused swap, since
+    # actually triggered this suggestion — None for a rain-caused one, since
     # rain isn't part of the new scoring engine (see auto_swap_service.py).
-    # Kept for auditability and so a future revert feature can recheck
-    # exactly these metrics rather than re-deriving "why" from swap_reason's
-    # free-text sentence.
+    # Kept for auditability and so a later revert can recheck exactly these
+    # metrics rather than re-deriving "why" from swap_reason's free-text.
     activity.swap_score_trace = score_trace
-    activity.swapped_at = datetime.utcnow()
+    if trip is not None:
+        swap_history.record_suggestion(
+            db, activity, trip, alternate, reason,
+            attempt=activity.swap_attempts, source=source, rule_id=rule_id,
+            score=(score_trace or {}).get("adjusted"), model=MODEL,
+        )
+    await db.commit()
+
+
+async def accept_swap(db: AsyncSession, activity: Activity) -> None:
+    """Apply a pending suggestion to the itinerary — the user said yes."""
+    now = datetime.utcnow()
+    await swap_history.resolve_open(db, activity.id, "accepted")
+    activity.is_swapped = True
+    activity.swap_status = "accepted"
+    activity.swap_resolved_at = now
+    activity.swapped_at = now
     activity.is_reverted = False
     # Stashed before being overwritten below — original_lat/lng have no
     # other backup (unlike name/location, which this function never
@@ -128,13 +201,60 @@ async def apply_swap(
     # reflects the activity's current plan, so it must move to the
     # alternative's coordinates here or it silently keeps pointing at the
     # rained-out original instead of the new venue.
-    activity.lat = alternate["lat"]
-    activity.lng = alternate["lng"]
+    if activity.alternate_lat is not None:
+        activity.lat = activity.alternate_lat
+    if activity.alternate_lng is not None:
+        activity.lng = activity.alternate_lng
     # Same reasoning as lat/lng above: `type` reflects the current plan, not
     # the pre-swap original. Claude can pick indoor OR a different outdoor
     # spot (see the system prompt above) — it must not be assumed indoor.
-    activity.type = alternate["type"]
+    if activity.alternate_type:
+        activity.type = activity.alternate_type
     await db.commit()
+
+
+async def reject_swap(db: AsyncSession, activity: Activity) -> None:
+    """The user kept the original plan. The alternate_* fields stay on the
+    row as a record of what was declined; auto_swap_service never
+    re-suggests a rejected activity."""
+    await swap_history.resolve_open(db, activity.id, "rejected")
+    activity.swap_status = "rejected"
+    activity.swap_resolved_at = datetime.utcnow()
+    await db.commit()
+
+
+async def reopen_swap(db: AsyncSession, activity: Activity) -> None:
+    """"Suggest again": a rejected suggestion goes back to pending, same
+    alternative, no new Claude call. If the weather has cleared since, the
+    next scheduled check withdraws it like any stale pending suggestion."""
+    await swap_history.reopen_latest_rejected(db, activity.id)
+    activity.swap_status = "pending"
+    activity.swap_resolved_at = None
+    await db.commit()
+
+
+def clear_suggestion(activity: Activity) -> None:
+    """Drop a suggestion's fields without committing (callers own the commit):
+    the weather cleared, or the user edited the activity themselves. Callers
+    close the history row first — see withdraw_suggestion()."""
+    activity.swap_status = ""
+    activity.swap_resolved_at = None
+    activity.swap_attempts = 0
+    activity.alternate_name = ""
+    activity.alternate_location = ""
+    activity.alternate_lat = None
+    activity.alternate_lng = None
+    activity.alternate_type = ""
+    activity.swap_reason = ""
+    activity.swap_score_trace = None
+
+
+async def withdraw_suggestion(db: AsyncSession, activity: Activity, outcome: str) -> None:
+    """clear_suggestion() plus closing the open history row as `outcome`
+    ("withdrawn" when the weather cleared, "discarded" when the user edited
+    the activity). No commit."""
+    await swap_history.resolve_open(db, activity.id, outcome)
+    clear_suggestion(activity)
 
 
 async def revert_activity(
@@ -145,11 +265,11 @@ async def revert_activity(
 ) -> None:
     """Undo a previous auto-swap once the weather that caused it has
     cleared (see auto_swap_service._check_revert). name/location were never
-    touched by apply_swap, so they're already the original plan — only
+    touched by accept_swap, so they're already the original plan — only
     lat/lng/type (overwritten in place above with no other backup) need
     restoring here. `reason`/`score_trace` come from
     weather_rules.should_revert()'s dominant_metric/score_trace, kept for
-    the same auditability reason apply_swap() keeps swap_reason/
+    the same auditability reason suggest_swap() keeps swap_reason/
     swap_score_trace."""
     activity.is_swapped = False
     activity.alternate_name = ""

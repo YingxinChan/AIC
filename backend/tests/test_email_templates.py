@@ -79,3 +79,35 @@ def test_swap_digest_email_falls_back_to_rain_icon_when_rule_id_missing():
     # missing/blank one.
     html, text = email_templates.swap_digest_email([_swap()])
     assert "☔ Heavy rain expected" in html
+
+
+def test_swap_digest_email_presents_swaps_as_suggestions_not_done_deals():
+    html, text = email_templates.swap_digest_email([_swap()])
+
+    assert "SUGGESTED" in html
+    assert "REBOOKED" not in html
+    assert "suggested" in html.lower()
+    assert "accept or reject" in html.lower()
+    assert "accept or reject" in text.lower()
+    assert "automatically updated" not in text
+    # The original is still the plan until the user accepts, so it isn't struck through.
+    assert "line-through" not in html
+
+
+def test_swap_digest_email_heading_and_tag_reflect_a_suggestion():
+    html, _ = email_templates.swap_digest_email([_swap()])
+
+    assert "suggested for your trip" in html.lower()
+    assert "SUGGESTED CHANGE" in html
+
+
+def test_reverted_only_digest_keeps_the_updated_heading():
+    reverted = [{
+        "trip_name": "Paris Trip", "day_date": "2026-08-01",
+        "restored_name": "Louvre Courtyard Walk", "restored_location": "Louvre, Paris",
+        "previous_alternate_name": "Musée d'Orsay", "previous_alternate_location": "Paris",
+    }]
+    html, _ = email_templates.swap_digest_email([], None, reverted)
+
+    assert "updated for weather" in html.lower()
+    assert "SUGGESTED CHANGE" not in html

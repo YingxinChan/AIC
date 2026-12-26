@@ -36,6 +36,7 @@ import { findDestinationImage } from './destinationImages'
 import TripSidebar from './TripSidebar'
 import { useWeatherInfoModal } from './useWeatherInfoModal'
 import { useActivityEditing } from './useActivityEditing'
+import { useSwapResponse } from './useSwapResponse'
 import { useTripEditing } from './useTripEditing'
 
 // --- SECTION 1: HELPER FUNCTIONS ---
@@ -620,6 +621,15 @@ export default function ItineraryPage() {
     handleCreateActivity,
     handleConfirmDeleteActivity,
   } = useActivityEditing({ tripId, setItinerary, toast, setItineraryNotice, selectedDate, tripStartDate: trip?.start_date })
+
+  const {
+    respondingActivityId,
+    respondingAction,
+    handleAcceptSwap,
+    handleRejectSwap,
+    handleSuggestAnother,
+    handleReopenSwap,
+  } = useSwapResponse({ tripId, setItinerary, toast, setItineraryNotice })
 
   const destination = trip?.destination || ''
 
@@ -1967,7 +1977,7 @@ export default function ItineraryPage() {
                       <span className="w-2.5 h-2.5 rounded-full bg-brand-600 ring-4 ring-brand-100 shrink-0 mt-2" />
                       {!isLast && <span className="w-px flex-1 bg-brand-100 mt-1.5 mb-1.5" />}
                     </div>
-                    <div className={`flex-1 rounded-2xl p-4 ${activity.is_swapped ? 'bg-amber-50/60 ring-1 ring-amber-100' : 'bg-surface'} ${isLast ? 'mb-0' : 'mb-4'}`}>
+                    <div className={`flex-1 rounded-2xl p-4 ${activity.is_swapped ? 'bg-amber-50/60 ring-1 ring-amber-100' : activity.swap_status === 'pending' ? 'bg-surface ring-1 ring-amber-200' : 'bg-surface'} ${isLast ? 'mb-0' : 'mb-4'}`}>
                       <div className="flex items-center gap-2 flex-wrap">
                         {/* Swapped: explicit before/after comparison (struck-through
                             original -> alternate) instead of just striking the name
@@ -2044,6 +2054,70 @@ export default function ItineraryPage() {
                           <p className="text-sm text-ink-muted">{activity.time_slot}</p>
                           <p className="text-sm text-ink-muted">{activity.location}</p>
                           <p className="text-sm text-ink-muted">{activity.description}</p>
+                          {activity.swap_status === 'pending' && (
+                            <div className="mt-3 rounded-xl bg-amber-50 ring-1 ring-amber-200 p-3.5">
+                              <p className="flex items-start gap-2 text-sm text-ink">
+                                <CloudRain size={15} className="text-amber-500 shrink-0 mt-0.5" />
+                                <span>
+                                  <span className="font-semibold">Suggested change:</span>{' '}
+                                  swap to <span className="font-semibold">{activity.alternate_name}</span>
+                                  {activity.alternate_location ? ` (${activity.alternate_location})` : ''}.{' '}
+                                  <span className="text-ink-muted">{activity.swap_reason}</span>
+                                </span>
+                              </p>
+                              <div className="flex flex-wrap items-center gap-2 mt-3">
+                                <Button
+                                  size="sm"
+                                  onClick={() => handleAcceptSwap(activity)}
+                                  disabled={respondingActivityId !== null}
+                                  aria-label={`Accept swap for ${activity.name}`}
+                                >
+                                  Accept
+                                </Button>
+                                <Button
+                                  size="sm"
+                                  variant="secondary"
+                                  onClick={() => handleRejectSwap(activity)}
+                                  disabled={respondingActivityId !== null}
+                                  aria-label={`Reject swap for ${activity.name}`}
+                                >
+                                  Reject
+                                </Button>
+                                {activity.can_suggest_another && (
+                                  <Button
+                                    size="sm"
+                                    variant="secondary"
+                                    onClick={() => handleSuggestAnother(activity)}
+                                    disabled={respondingActivityId !== null}
+                                    aria-label={`Suggest another swap for ${activity.name}`}
+                                  >
+                                    {respondingActivityId === activity.id && respondingAction === 'another'
+                                      ? 'Finding another…'
+                                      : 'Suggest another'}
+                                  </Button>
+                                )}
+                                {activity.swap_attempts > 0 && (
+                                  <span className="text-xs text-ink-muted ml-auto">
+                                    Suggestion {activity.swap_attempts} of {activity.swap_attempts_max}
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                          )}
+                          {activity.swap_status === 'rejected' && (
+                            <div className="flex flex-wrap items-center gap-2 mt-2">
+                              <p className="text-xs text-ink-muted">Suggested swap declined</p>
+                              <Button
+                                size="sm"
+                                variant="secondary"
+                                onClick={() => handleReopenSwap(activity)}
+                                disabled={respondingActivityId !== null}
+                                aria-label={`Suggest again for ${activity.name}`}
+                              >
+                                Suggest again
+                              </Button>
+                            </div>
+                          )}
                         </>
                       )}
                     </div>

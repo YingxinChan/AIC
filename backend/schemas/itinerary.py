@@ -15,6 +15,7 @@ class ActivityOut(BaseModel):
     alternate_name: str
     alternate_location: str
     swap_reason: str
+    swap_status: str
     weather_sensitivity: str
     is_fixed: bool
 

@@ -1,6 +1,6 @@
 from datetime import date, datetime
 from typing import Any
-from sqlalchemy import JSON, String, Date, DateTime, Boolean, Float, ForeignKey
+from sqlalchemy import JSON, String, Date, DateTime, Boolean, Float, ForeignKey, Integer
 from sqlalchemy.orm import Mapped, mapped_column
 from models.base import Base
 
@@ -29,9 +29,9 @@ class Activity(Base):
     # see auto_swap_service.py) or for an activity never swapped.
     swap_score_trace: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
 
-    # Pre-swap lat/lng, stashed by swap_service.apply_swap() before it moves
+    # Pre-swap lat/lng, stashed by swap_service.accept_swap() before it moves
     # lat/lng to the alternate's coordinates (which have no other backup —
-    # unlike name/location, which apply_swap never touches). None for an
+    # unlike name/location, which accept_swap never touches). None for an
     # activity never swapped; cleared back to None on revert.
     original_lat: Mapped[float | None] = mapped_column(Float, nullable=True)
     original_lng: Mapped[float | None] = mapped_column(Float, nullable=True)
@@ -55,9 +55,32 @@ class Activity(Base):
     # latest-event-overwrites model already used for the swap fields, not a
     # full history). is_reverted distinguishes "never touched" from "was
     # swapped then reverted", since is_swapped=False alone can't tell those
-    # apart. Set by services/swap_service.py's apply_swap()/revert_activity().
+    # apart. Set by services/swap_service.py's accept_swap()/revert_activity().
     swapped_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     reverted_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     is_reverted: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
     revert_reason: Mapped[str] = mapped_column(String(255), default="", server_default="")
     revert_score: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+
+    # The user's outcome on a weather-swap suggestion. "" = never suggested,
+    # "pending" = Claude proposed an alternate (alternate_* filled in, but
+    # is_swapped stays False and lat/lng/type are untouched until the user
+    # accepts), "accepted" = applied to the itinerary (is_swapped=True),
+    # "rejected" = the user kept the original. See services/swap_service.py's
+    # suggest_swap()/accept_swap()/reject_swap(). Rows swapped automatically
+    # before this existed stay "" with is_swapped=True (legacy).
+    swap_status: Mapped[str] = mapped_column(String(10), default="", server_default="")
+    swap_resolved_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+    # The pending alternate's map pin/type, held until accept_swap() moves
+    # lat/lng/type onto them — alternate_name/alternate_location above only
+    # carry the text. None/"" unless a suggestion is pending or was resolved.
+    alternate_lat: Mapped[float | None] = mapped_column(Float, nullable=True)
+    alternate_lng: Mapped[float | None] = mapped_column(Float, nullable=True)
+    alternate_type: Mapped[str] = mapped_column(String(10), default="", server_default="")
+
+    # How many suggestions Claude has made for this activity in the current
+    # cycle (1 = the weather check's own, 2.. = "Suggest another"); caps the
+    # user-triggered ones at swap_service.MAX_SWAP_ATTEMPTS. Reset to 0 when a
+    # suggestion is cleared. The full per-attempt record is in swap_suggestions.
+    swap_attempts: Mapped[int] = mapped_column(Integer, default=0, server_default="0")

@@ -3,11 +3,14 @@ import json
 from datetime import date, timedelta
 from unittest.mock import AsyncMock, MagicMock
 
+import pytest
 from sqlalchemy import select
 
 from models.activity import Activity
 from services.weather_rules import RainRule, WeatherRiskRule
-from tests.conftest import _TestSessionLocal
+from models.swap_suggestion import SwapSuggestion
+from models.trip import Trip
+from tests.conftest import _TestSessionLocal, history_rows
 
 LONDON_COORDS = (51.5074, -0.1278)
 TODAY = date.today()
@@ -1424,3 +1427,714 @@ def test_delete_activity_last_one_returns_not_generated(auth_client, monkeypatch
     response = auth_client.delete(f"/api/trips/{trip_id}/itinerary/activities/{activity.id}")
     assert response.status_code == 200
     assert response.json()["status"] == "not_generated"
+
+
+# ---------------------------------------------------------------------------
+# Accepting / rejecting a suggested weather swap
+# ---------------------------------------------------------------------------
+
+def _swap_trip(auth_client):
+    """A trip whose days are today/tomorrow — accept/reject refuse activities
+    whose day has already passed, so the fixed 2026-08 dates used elsewhere
+    in this file can't be used here."""
+    return _create_trip(auth_client, start=TODAY.isoformat(), end=(TODAY + timedelta(days=2)).isoformat())
+
+
+_HISTORY_IDS = {}  # activity_id -> its seeded history row id (survives deleting the activity)
+
+
+def _seed_swap_activity(trip_id, swap_status="pending", attempts=1, **overrides):
+    """Insert an outdoor activity in the given swap state, plus the matching
+    swap_suggestions row. "pending" carries a Claude-style suggestion (indoor
+    British Museum); "accepted" is the same suggestion already applied."""
+    fields = dict(
+        trip_id=trip_id, day_date=TODAY, name="Hyde Park Walk", type="outdoor",
+        time_slot="10:00 - 12:00", location="Hyde Park", lat=51.5073, lng=-0.1657,
+        swap_status=swap_status,
+    )
+    if swap_status:
+        fields.update(
+            alternate_name="British Museum", alternate_location="Great Russell St",
+            alternate_lat=51.5194, alternate_lng=-0.1270, alternate_type="indoor",
+            swap_reason="Heavy rain expected (80% chance)", swap_attempts=attempts,
+        )
+    if swap_status == "accepted":
+        fields.update(is_swapped=True, type="indoor", lat=51.5194, lng=-0.1270,
+                      original_lat=51.5073, original_lng=-0.1657)
+    fields.update(overrides)
+
+    async def _inner():
+        async with _TestSessionLocal() as db:
+            activity = Activity(**fields)
+            db.add(activity)
+            await db.flush()
+            if swap_status:
+                trip = await db.get(Trip, trip_id)
+                history = SwapSuggestion(
+                    user_id=trip.user_id, trip_id=trip_id, activity_id=activity.id,
+                    destination=trip.destination or "", day_date=activity.day_date,
+                    time_slot=activity.time_slot, original_name=activity.name,
+                    original_location=activity.location, original_type="outdoor",
+                    alternate_name="British Museum", alternate_location="Great Russell St",
+                    alternate_type="indoor", reason="Heavy rain expected (80% chance)",
+                    rule_id="rain", score=90.0, model="claude-haiku-4-5",
+                    attempt_number=attempts, source="auto", outcome=swap_status,
+                )
+                db.add(history)
+                await db.flush()
+                _HISTORY_IDS[activity.id] = history.id
+            await db.commit()
+            return activity.id
+    return asyncio.run(_inner())
+
+
+def _get_activity_row(activity_id):
+    async def _inner():
+        async with _TestSessionLocal() as db:
+            result = await db.execute(select(Activity).where(Activity.id == activity_id))
+            return result.scalar_one_or_none()
+    return asyncio.run(_inner())
+
+
+def _api_activity(itinerary, activity_id):
+    return next(a for day in itinerary["days"] for a in day["activities"] if a["id"] == activity_id)
+
+
+def _swap_url(trip_id, activity_id, action):
+    return f"/api/trips/{trip_id}/itinerary/activities/{activity_id}/swap/{action}"
+
+
+@pytest.mark.parametrize("action", ["accept", "reject"])
+def test_swap_response_requires_auth(client, action):
+    assert client.post(_swap_url(1, 1, action)).status_code == 401
+
+
+@pytest.mark.parametrize("action", ["accept", "reject"])
+def test_swap_response_404_for_missing_trip(auth_client, action):
+    assert auth_client.post(_swap_url(999999, 1, action)).status_code == 404
+
+
+@pytest.mark.parametrize("action", ["accept", "reject"])
+def test_swap_response_404_for_missing_activity(auth_client, action):
+    trip_id = _swap_trip(auth_client)
+    assert auth_client.post(_swap_url(trip_id, 999999, action)).status_code == 404
+
+
+@pytest.mark.parametrize("action", ["accept", "reject"])
+def test_swap_response_404_for_another_users_trip(auth_client, other_auth_client, action):
+    trip_id = _swap_trip(auth_client)
+    activity_id = _seed_swap_activity(trip_id)
+
+    response = other_auth_client.post(_swap_url(trip_id, activity_id, action))
+
+    assert response.status_code == 404
+    assert _get_activity_row(activity_id).swap_status == "pending"
+
+
+def test_accept_swap_updates_the_itinerary(auth_client):
+    trip_id = _swap_trip(auth_client)
+    activity_id = _seed_swap_activity(trip_id)
+
+    response = auth_client.post(_swap_url(trip_id, activity_id, "accept"))
+
+    assert response.status_code == 200
+    activity = _api_activity(response.json(), activity_id)
+    assert activity["swap_status"] == "accepted"
+    assert activity["is_swapped"] is True
+    assert activity["alternate_name"] == "British Museum"
+    assert activity["type"] == "indoor"
+    assert (activity["lat"], activity["lng"]) == (51.5194, -0.1270)
+    # Same day and slot — a swap substitutes in place.
+    assert activity["time_slot"] == "10:00 - 12:00"
+    row = _get_activity_row(activity_id)
+    assert row.swap_resolved_at is not None
+    assert (row.original_lat, row.original_lng) == (51.5073, -0.1657)
+
+
+def test_reject_swap_keeps_the_original_plan(auth_client):
+    trip_id = _swap_trip(auth_client)
+    activity_id = _seed_swap_activity(trip_id)
+
+    response = auth_client.post(_swap_url(trip_id, activity_id, "reject"))
+
+    assert response.status_code == 200
+    activity = _api_activity(response.json(), activity_id)
+    assert activity["swap_status"] == "rejected"
+    assert activity["is_swapped"] is False
+    assert activity["type"] == "outdoor"
+    assert (activity["lat"], activity["lng"]) == (51.5073, -0.1657)
+    assert _get_activity_row(activity_id).swap_resolved_at is not None
+
+
+# (state the activity starts in, action) -> (HTTP status, swap_status after).
+# Repeating the action that already happened is a no-op 200 (a double-click or
+# retry must not error); a conflicting action, or one with nothing pending, is
+# a 409 that leaves the row untouched.
+@pytest.mark.parametrize("start, action, expected_code, expected_status", [
+    ("",         "accept", 409, ""),
+    ("",         "reject", 409, ""),
+    ("pending",  "accept", 200, "accepted"),
+    ("pending",  "reject", 200, "rejected"),
+    ("accepted", "accept", 200, "accepted"),
+    ("accepted", "reject", 409, "accepted"),
+    ("rejected", "reject", 200, "rejected"),
+    ("rejected", "accept", 409, "rejected"),
+])
+def test_swap_response_state_transitions(auth_client, start, action, expected_code, expected_status):
+    trip_id = _swap_trip(auth_client)
+    activity_id = _seed_swap_activity(trip_id, swap_status=start)
+
+    response = auth_client.post(_swap_url(trip_id, activity_id, action))
+
+    assert response.status_code == expected_code
+    assert _get_activity_row(activity_id).swap_status == expected_status
+
+
+def test_repeated_accept_does_not_re_apply_the_swap(auth_client):
+    trip_id = _swap_trip(auth_client)
+    activity_id = _seed_swap_activity(trip_id)
+
+    auth_client.post(_swap_url(trip_id, activity_id, "accept"))
+    first = _get_activity_row(activity_id)
+    response = auth_client.post(_swap_url(trip_id, activity_id, "accept"))
+    second = _get_activity_row(activity_id)
+
+    assert response.status_code == 200
+    # A second apply would stash the alternate's coordinates as the "original".
+    assert (second.original_lat, second.original_lng) == (51.5073, -0.1657)
+    assert second.swapped_at == first.swapped_at
+
+
+@pytest.mark.parametrize("action", ["accept", "reject"])
+def test_swap_response_409_when_the_day_has_passed(auth_client, action):
+    trip_id = _create_trip(auth_client)  # 2026-08-01..02, already in the past
+    activity_id = _seed_swap_activity(trip_id, day_date=date(2026, 8, 1))
+
+    response = auth_client.post(_swap_url(trip_id, activity_id, action))
+
+    assert response.status_code == 409
+    assert _get_activity_row(activity_id).swap_status == "pending"
+
+
+@pytest.mark.parametrize("action", ["accept", "reject"])
+def test_swap_response_409_for_a_fixed_activity(auth_client, action):
+    trip_id = _swap_trip(auth_client)
+    activity_id = _seed_swap_activity(trip_id, is_fixed=True)
+
+    response = auth_client.post(_swap_url(trip_id, activity_id, action))
+
+    assert response.status_code == 409
+    assert _get_activity_row(activity_id).swap_status == "pending"
+
+
+def test_get_itinerary_exposes_swap_status_and_the_pending_alternate(auth_client):
+    trip_id = _swap_trip(auth_client)
+    activity_id = _seed_swap_activity(trip_id)
+
+    activity = _api_activity(auth_client.get(f"/api/trips/{trip_id}/itinerary/").json(), activity_id)
+
+    assert activity["swap_status"] == "pending"
+    assert activity["is_swapped"] is False
+    assert activity["alternate_name"] == "British Museum"
+    assert activity["alternate_location"] == "Great Russell St"
+    assert activity["swap_reason"] == "Heavy rain expected (80% chance)"
+
+
+def test_editing_a_pending_activity_withdraws_the_suggestion(auth_client):
+    trip_id = _swap_trip(auth_client)
+    activity_id = _seed_swap_activity(trip_id)
+
+    response = auth_client.patch(
+        f"/api/trips/{trip_id}/itinerary/activities/{activity_id}", json={"name": "Kew Gardens"},
+    )
+
+    assert response.status_code == 200
+    activity = _api_activity(response.json(), activity_id)
+    assert activity["name"] == "Kew Gardens"
+    assert activity["swap_status"] == ""
+    assert activity["alternate_name"] == ""
+    # ...so Accept now has nothing to apply.
+    assert auth_client.post(_swap_url(trip_id, activity_id, "accept")).status_code == 409
+
+
+def test_editing_a_rejected_activity_allows_a_fresh_suggestion_later(auth_client):
+    trip_id = _swap_trip(auth_client)
+    activity_id = _seed_swap_activity(trip_id, swap_status="rejected")
+
+    auth_client.patch(
+        f"/api/trips/{trip_id}/itinerary/activities/{activity_id}", json={"name": "Kew Gardens"},
+    )
+
+    row = _get_activity_row(activity_id)
+    assert row.swap_status == ""  # "declined" described the old plan, not this one
+    assert row.alternate_name == ""
+
+
+def test_editing_an_accepted_swap_clears_the_outcome(auth_client):
+    trip_id = _swap_trip(auth_client)
+    activity_id = _seed_swap_activity(trip_id, swap_status="accepted")
+
+    auth_client.patch(
+        f"/api/trips/{trip_id}/itinerary/activities/{activity_id}", json={"name": "Kew Gardens"},
+    )
+
+    row = _get_activity_row(activity_id)
+    assert row.is_swapped is False
+    assert row.swap_status == ""
+    assert row.swapped_at is None
+    assert (row.original_lat, row.original_lng) == (None, None)
+
+
+def test_editing_unrelated_fields_keeps_a_pending_suggestion(auth_client):
+    trip_id = _swap_trip(auth_client)
+    activity_id = _seed_swap_activity(trip_id)
+
+    auth_client.patch(
+        f"/api/trips/{trip_id}/itinerary/activities/{activity_id}", json={"time_slot": "14:00 - 16:00"},
+    )
+
+    row = _get_activity_row(activity_id)
+    assert row.swap_status == "pending"
+    assert row.alternate_name == "British Museum"
+
+
+def test_marking_a_pending_activity_fixed_withdraws_the_suggestion(auth_client):
+    trip_id = _swap_trip(auth_client)
+    activity_id = _seed_swap_activity(trip_id)
+
+    auth_client.patch(
+        f"/api/trips/{trip_id}/itinerary/activities/{activity_id}", json={"is_fixed": True},
+    )
+
+    row = _get_activity_row(activity_id)
+    assert row.is_fixed is True
+    assert row.swap_status == ""
+
+
+def test_regenerating_the_itinerary_discards_a_pending_suggestion(auth_client, monkeypatch):
+    _mock_claude(monkeypatch)
+    trip_id = _create_trip(auth_client)
+    activity_id = _seed_swap_activity(trip_id, day_date=date(2026, 8, 1))
+
+    response = auth_client.post(f"/api/trips/{trip_id}/itinerary/generate")
+
+    assert response.status_code == 200
+    assert _get_activity_row(activity_id) is None
+    # Accept on the discarded suggestion fails cleanly instead of resurrecting it.
+    assert auth_client.post(_swap_url(trip_id, activity_id, "accept")).status_code == 404
+
+
+def _mock_another(monkeypatch, alternate=None, side_effect=None):
+    alternate = alternate or {
+        "name": "Science Museum", "location": "Exhibition Rd",
+        "lat": 51.4978, "lng": -0.1745, "type": "indoor",
+    }
+    mock = AsyncMock(return_value=alternate, side_effect=side_effect)
+    monkeypatch.setattr("services.itinerary_service.swap_service.find_alternative_activity", mock)
+    return mock
+
+
+# ---------------------------------------------------------------------------
+# swap_suggestions history: the user's outcome is recorded per attempt
+# ---------------------------------------------------------------------------
+
+def test_accept_and_reject_record_the_outcome_in_history(auth_client):
+    trip_id = _swap_trip(auth_client)
+    accepted_id = _seed_swap_activity(trip_id, name="Walk A")
+    rejected_id = _seed_swap_activity(trip_id, name="Walk B")
+
+    auth_client.post(_swap_url(trip_id, accepted_id, "accept"))
+    auth_client.post(_swap_url(trip_id, rejected_id, "reject"))
+
+    accepted, rejected = history_rows(accepted_id)[0], history_rows(rejected_id)[0]
+    assert accepted.outcome == "accepted" and accepted.resolved_at is not None
+    assert rejected.outcome == "rejected" and rejected.resolved_at is not None
+
+
+# ---------------------------------------------------------------------------
+# "Suggest again" — bring a rejected suggestion back
+# ---------------------------------------------------------------------------
+
+def test_reopen_requires_auth(client):
+    assert client.post(_swap_url(1, 1, "reopen")).status_code == 401
+
+
+def test_reopen_404s(auth_client, other_auth_client):
+    assert auth_client.post(_swap_url(999999, 1, "reopen")).status_code == 404
+    trip_id = _swap_trip(auth_client)
+    assert auth_client.post(_swap_url(trip_id, 999999, "reopen")).status_code == 404
+    activity_id = _seed_swap_activity(trip_id, swap_status="rejected")
+    assert other_auth_client.post(_swap_url(trip_id, activity_id, "reopen")).status_code == 404
+    assert _get_activity_row(activity_id).swap_status == "rejected"
+
+
+@pytest.mark.parametrize("start, expected_code, expected_status", [
+    ("",         409, ""),
+    ("pending",  200, "pending"),    # already pending: a no-op, not an error
+    ("accepted", 409, "accepted"),
+    ("rejected", 200, "pending"),
+])
+def test_reopen_state_transitions(auth_client, start, expected_code, expected_status):
+    trip_id = _swap_trip(auth_client)
+    activity_id = _seed_swap_activity(trip_id, swap_status=start)
+
+    response = auth_client.post(_swap_url(trip_id, activity_id, "reopen"))
+
+    assert response.status_code == expected_code
+    assert _get_activity_row(activity_id).swap_status == expected_status
+
+
+def test_reopen_brings_the_same_suggestion_back_without_calling_claude(auth_client, monkeypatch):
+    mock_find = _mock_another(monkeypatch)
+    trip_id = _swap_trip(auth_client)
+    activity_id = _seed_swap_activity(trip_id)
+    auth_client.post(_swap_url(trip_id, activity_id, "reject"))
+
+    response = auth_client.post(_swap_url(trip_id, activity_id, "reopen"))
+
+    assert response.status_code == 200
+    activity = _api_activity(response.json(), activity_id)
+    assert activity["swap_status"] == "pending"
+    assert activity["alternate_name"] == "British Museum"
+    mock_find.assert_not_called()
+    row = _get_activity_row(activity_id)
+    assert row.swap_resolved_at is None
+    # The same history row went rejected -> pending, remembering the change of mind.
+    rows = history_rows(activity_id)
+    assert len(rows) == 1
+    assert (rows[0].outcome, rows[0].reopened_count, rows[0].resolved_at) == ("pending", 1, None)
+
+
+def test_reopened_suggestion_can_then_be_accepted(auth_client):
+    trip_id = _swap_trip(auth_client)
+    activity_id = _seed_swap_activity(trip_id)
+    auth_client.post(_swap_url(trip_id, activity_id, "reject"))
+    auth_client.post(_swap_url(trip_id, activity_id, "reopen"))
+
+    response = auth_client.post(_swap_url(trip_id, activity_id, "accept"))
+
+    assert response.status_code == 200
+    assert _get_activity_row(activity_id).is_swapped is True
+    row = history_rows(activity_id)[0]
+    assert (row.outcome, row.reopened_count) == ("accepted", 1)
+
+
+@pytest.mark.parametrize("overrides", [
+    {"day_date": date(2026, 8, 1)},   # the day has passed
+    {"is_fixed": True},
+])
+def test_reopen_409_when_the_day_has_passed_or_the_activity_is_fixed(auth_client, overrides):
+    trip_id = _create_trip(auth_client)  # 2026-08-01..02, already in the past
+    activity_id = _seed_swap_activity(trip_id, swap_status="rejected", **{"day_date": date(2026, 8, 2), **overrides})
+
+    assert auth_client.post(_swap_url(trip_id, activity_id, "reopen")).status_code == 409
+    assert _get_activity_row(activity_id).swap_status == "rejected"
+
+
+# ---------------------------------------------------------------------------
+# "Suggest another" — ask Claude for a different venue (max 3 attempts)
+# ---------------------------------------------------------------------------
+
+def test_another_requires_auth(client):
+    assert client.post(_swap_url(1, 1, "another")).status_code == 401
+
+
+def test_another_404s(auth_client, other_auth_client, monkeypatch):
+    mock_find = _mock_another(monkeypatch)
+    assert auth_client.post(_swap_url(999999, 1, "another")).status_code == 404
+    trip_id = _swap_trip(auth_client)
+    assert auth_client.post(_swap_url(trip_id, 999999, "another")).status_code == 404
+    activity_id = _seed_swap_activity(trip_id)
+    assert other_auth_client.post(_swap_url(trip_id, activity_id, "another")).status_code == 404
+    mock_find.assert_not_called()
+    assert _get_activity_row(activity_id).alternate_name == "British Museum"
+
+
+def test_another_replaces_the_pending_suggestion_and_records_the_new_attempt(auth_client, monkeypatch):
+    mock_find = _mock_another(monkeypatch)
+    trip_id = _swap_trip(auth_client)
+    activity_id = _seed_swap_activity(trip_id)
+    _seed_swap_activity(trip_id, swap_status="", name="Tate Modern Visit", type="indoor")
+
+    response = auth_client.post(_swap_url(trip_id, activity_id, "another"))
+
+    assert response.status_code == 200
+    activity = _api_activity(response.json(), activity_id)
+    assert activity["swap_status"] == "pending"
+    assert activity["alternate_name"] == "Science Museum"
+    assert activity["alternate_location"] == "Exhibition Rd"
+    assert activity["swap_attempts"] == 2
+    assert activity["can_suggest_another"] is True
+    # Still just a suggestion: the live plan hasn't moved.
+    assert (activity["type"], activity["lat"], activity["lng"]) == ("outdoor", 51.5073, -0.1657)
+
+    # Claude was told about the weather reason, and never to repeat a venue
+    # already offered for this activity or planned elsewhere on the trip.
+    args, kwargs = mock_find.call_args
+    assert args[2] == "Heavy rain expected (80% chance)"
+    # ...and which venues the traveler already turned down, so the prompt can say so.
+    assert kwargs["declined_names"] == ["British Museum"]
+    assert {"British Museum", "Tate Modern Visit", "Hyde Park Walk"} <= set(kwargs["exclude_names"])
+
+    first, second = history_rows(activity_id)
+    assert (first.attempt_number, first.alternate_name, first.outcome) == (1, "British Museum", "replaced")
+    assert first.resolved_at is not None
+    assert (second.attempt_number, second.alternate_name, second.outcome, second.source) == (
+        2, "Science Museum", "pending", "user",
+    )
+    # The weather trigger carries over to the new attempt.
+    assert (second.rule_id, second.reason) == ("rain", "Heavy rain expected (80% chance)")
+    assert second.original_name == "Hyde Park Walk"
+
+    # ...and the new suggestion can be accepted like any other.
+    auth_client.post(_swap_url(trip_id, activity_id, "accept"))
+    final = history_rows(activity_id)
+    assert [r.outcome for r in final] == ["replaced", "accepted"]
+    assert _get_activity_row(activity_id).alternate_name == "Science Museum"
+    assert (_get_activity_row(activity_id).lat, _get_activity_row(activity_id).lng) == (51.4978, -0.1745)
+
+
+def test_another_is_capped_at_three_attempts(auth_client, monkeypatch):
+    names = iter(["Science Museum", "Natural History Museum", "V&A Museum"])
+    mock_find = _mock_another(monkeypatch, side_effect=lambda *a, **k: {
+        "name": next(names), "location": "South Kensington", "lat": 51.49, "lng": -0.17, "type": "indoor",
+    })
+    trip_id = _swap_trip(auth_client)
+    activity_id = _seed_swap_activity(trip_id)  # attempt 1
+
+    assert auth_client.post(_swap_url(trip_id, activity_id, "another")).status_code == 200  # attempt 2
+    third = auth_client.post(_swap_url(trip_id, activity_id, "another"))                    # attempt 3
+    assert third.status_code == 200
+    assert _api_activity(third.json(), activity_id)["can_suggest_another"] is False
+
+    fourth = auth_client.post(_swap_url(trip_id, activity_id, "another"))
+    assert fourth.status_code == 409
+    assert mock_find.call_count == 2  # the 4th request never reached Claude
+    rows = history_rows(activity_id)
+    assert [(r.attempt_number, r.outcome) for r in rows] == [(1, "replaced"), (2, "replaced"), (3, "pending")]
+    assert _get_activity_row(activity_id).swap_attempts == 3
+    # The third offer can still be accepted or rejected.
+    assert auth_client.post(_swap_url(trip_id, activity_id, "reject")).status_code == 200
+
+
+def test_another_excludes_every_venue_already_offered_for_the_activity(auth_client, monkeypatch):
+    mock_find = _mock_another(monkeypatch)
+    trip_id = _swap_trip(auth_client)
+    activity_id = _seed_swap_activity(trip_id)
+
+    auth_client.post(_swap_url(trip_id, activity_id, "another"))   # offers Science Museum
+    mock_find.return_value = {
+        "name": "V&A Museum", "location": "Cromwell Rd", "lat": 51.49, "lng": -0.17, "type": "indoor",
+    }
+    auth_client.post(_swap_url(trip_id, activity_id, "another"))
+
+    excluded = set(mock_find.call_args.kwargs["exclude_names"])
+    assert {"British Museum", "Science Museum"} <= excluded
+
+
+@pytest.mark.parametrize("start", ["", "accepted", "rejected"])
+def test_another_409_unless_the_suggestion_is_pending(auth_client, monkeypatch, start):
+    mock_find = _mock_another(monkeypatch)
+    trip_id = _swap_trip(auth_client)
+    activity_id = _seed_swap_activity(trip_id, swap_status=start)
+
+    response = auth_client.post(_swap_url(trip_id, activity_id, "another"))
+
+    assert response.status_code == 409
+    mock_find.assert_not_called()
+    assert _get_activity_row(activity_id).swap_status == start
+
+
+@pytest.mark.parametrize("overrides", [
+    {"day_date": date(2026, 8, 2)},   # the day has passed
+    {"is_fixed": True},
+])
+def test_another_409_when_the_day_has_passed_or_the_activity_is_fixed(auth_client, monkeypatch, overrides):
+    mock_find = _mock_another(monkeypatch)
+    trip_id = _create_trip(auth_client)
+    activity_id = _seed_swap_activity(trip_id, **{"day_date": date(2026, 8, 2), **overrides})
+
+    assert auth_client.post(_swap_url(trip_id, activity_id, "another")).status_code == 409
+    mock_find.assert_not_called()
+
+
+def test_another_keeps_the_existing_suggestion_when_claude_fails(auth_client, monkeypatch):
+    _mock_another(monkeypatch, side_effect=RuntimeError("Claude down"))
+    trip_id = _swap_trip(auth_client)
+    activity_id = _seed_swap_activity(trip_id)
+
+    response = auth_client.post(_swap_url(trip_id, activity_id, "another"))
+
+    assert response.status_code == 502
+    assert "try again" in response.json()["detail"].lower()
+    row = _get_activity_row(activity_id)
+    assert (row.swap_status, row.alternate_name, row.swap_attempts) == ("pending", "British Museum", 1)
+    # A failed attempt isn't counted and leaves no stray history.
+    rows = history_rows(activity_id)
+    assert [(r.attempt_number, r.outcome) for r in rows] == [(1, "pending")]
+
+
+def test_another_409_if_the_suggestion_changed_while_claude_was_thinking(auth_client, monkeypatch):
+    trip_id = _swap_trip(auth_client)
+    activity_id = _seed_swap_activity(trip_id)
+
+    async def _user_rejects_meanwhile(*args, **kwargs):
+        # Another tab rejects the suggestion while this request waits on Claude.
+        async with _TestSessionLocal() as db:
+            result = await db.execute(select(Activity).where(Activity.id == activity_id))
+            result.scalar_one().swap_status = "rejected"
+            await db.commit()
+        return {"name": "Science Museum", "location": "Exhibition Rd", "lat": 51.49, "lng": -0.17, "type": "indoor"}
+
+    monkeypatch.setattr(
+        "services.itinerary_service.swap_service.find_alternative_activity",
+        AsyncMock(side_effect=_user_rejects_meanwhile),
+    )
+
+    response = auth_client.post(_swap_url(trip_id, activity_id, "another"))
+
+    assert response.status_code == 409
+    row = _get_activity_row(activity_id)
+    assert (row.swap_status, row.alternate_name, row.swap_attempts) == ("rejected", "British Museum", 1)
+    assert len(history_rows(activity_id)) == 1
+
+
+def test_get_itinerary_exposes_attempt_info(auth_client):
+    trip_id = _swap_trip(auth_client)
+    pending = _seed_swap_activity(trip_id, attempts=2, name="Walk A")
+    capped = _seed_swap_activity(trip_id, attempts=3, name="Walk B")
+    rejected = _seed_swap_activity(trip_id, swap_status="rejected", name="Walk C")
+    itinerary = auth_client.get(f"/api/trips/{trip_id}/itinerary/").json()
+
+    a, b, c = (_api_activity(itinerary, i) for i in (pending, capped, rejected))
+    assert (a["swap_attempts"], a["swap_attempts_max"], a["can_suggest_another"]) == (2, 3, True)
+    assert (b["swap_attempts"], b["can_suggest_another"]) == (3, False)
+    assert c["can_suggest_another"] is False  # only a pending suggestion can ask for another
+
+
+# ---------------------------------------------------------------------------
+# History is closed out (never left "pending") when the activity goes away
+# ---------------------------------------------------------------------------
+
+def test_editing_a_pending_activity_marks_its_history_discarded(auth_client):
+    trip_id = _swap_trip(auth_client)
+    activity_id = _seed_swap_activity(trip_id)
+
+    auth_client.patch(f"/api/trips/{trip_id}/itinerary/activities/{activity_id}", json={"name": "Kew Gardens"})
+
+    row = history_rows(activity_id)[0]
+    assert (row.outcome, row.alternate_name) == ("discarded", "British Museum")
+    assert row.resolved_at is not None
+    assert _get_activity_row(activity_id).swap_attempts == 0  # next suggestion starts a fresh cycle
+
+
+def test_marking_a_pending_activity_fixed_marks_its_history_discarded(auth_client):
+    trip_id = _swap_trip(auth_client)
+    activity_id = _seed_swap_activity(trip_id)
+
+    auth_client.patch(f"/api/trips/{trip_id}/itinerary/activities/{activity_id}", json={"is_fixed": True})
+
+    assert history_rows(activity_id)[0].outcome == "discarded"
+
+
+def test_deleting_an_activity_keeps_its_history_as_discarded(auth_client):
+    trip_id = _swap_trip(auth_client)
+    activity_id = _seed_swap_activity(trip_id)
+    history_id = _HISTORY_IDS[activity_id]
+
+    assert auth_client.delete(f"/api/trips/{trip_id}/itinerary/activities/{activity_id}").status_code == 200
+
+    row = history_rows(row_id=history_id)[0]
+    assert row.outcome == "discarded"
+    assert row.activity_id is None  # SET NULL — the record outlives the activity
+    assert (row.original_name, row.alternate_name) == ("Hyde Park Walk", "British Museum")
+
+
+def test_regenerating_discards_pending_history_but_keeps_fixed_activities_untouched(auth_client, monkeypatch):
+    _mock_claude(monkeypatch)
+    trip_id = _create_trip(auth_client)
+    loose = _seed_swap_activity(trip_id, day_date=date(2026, 8, 1), name="Loose Walk")
+    fixed = _seed_swap_activity(trip_id, day_date=date(2026, 8, 1), name="Booked Tour", is_fixed=True)
+    loose_history = _HISTORY_IDS[loose]
+
+    auth_client.post(f"/api/trips/{trip_id}/itinerary/generate")
+
+    assert history_rows(row_id=loose_history)[0].outcome == "discarded"
+    assert history_rows(fixed)[0].outcome == "pending"  # fixed rows survive a regenerate
+
+
+def test_deleting_a_trip_keeps_history_as_discarded(auth_client):
+    trip_id = _swap_trip(auth_client)
+    activity_id = _seed_swap_activity(trip_id)
+    history_id = _HISTORY_IDS[activity_id]
+
+    assert auth_client.delete(f"/api/trips/{trip_id}").status_code == 204
+
+    row = history_rows(row_id=history_id)[0]
+    assert row.outcome == "discarded"
+    assert (row.trip_id, row.activity_id) == (None, None)
+    assert row.destination is not None and row.original_name == "Hyde Park Walk"
+
+
+def test_another_rejects_a_repeat_of_an_already_offered_venue(auth_client, monkeypatch):
+    # Claude is told not to repeat a venue, but if it does anyway (even with
+    # different capitalisation) the user must not see the same place offered
+    # again as "another" — fail instead, and don't count an attempt.
+    _mock_another(monkeypatch, alternate={
+        "name": "british museum ", "location": "Great Russell St", "lat": 51.5194, "lng": -0.127, "type": "indoor",
+    })
+    trip_id = _swap_trip(auth_client)
+    activity_id = _seed_swap_activity(trip_id)
+
+    response = auth_client.post(_swap_url(trip_id, activity_id, "another"))
+
+    assert response.status_code == 502
+    row = _get_activity_row(activity_id)
+    assert (row.swap_status, row.alternate_name, row.swap_attempts) == ("pending", "British Museum", 1)
+    assert [(r.attempt_number, r.outcome) for r in history_rows(activity_id)] == [(1, "pending")]
+
+
+# (state, the edit) -> the swap_status that remains. Only a change of *day*
+# resets a pending/rejected suggestion (the weather it was about is gone);
+# editing the time, or re-saving the same day, leaves it alone, and an
+# accepted swap is the user's choice so it moves with the activity.
+@pytest.mark.parametrize("start, patch, expected_status", [
+    ("pending",  {"day_date": (TODAY + timedelta(days=1)).isoformat()}, ""),
+    ("rejected", {"day_date": (TODAY + timedelta(days=1)).isoformat()}, ""),
+    ("accepted", {"day_date": (TODAY + timedelta(days=1)).isoformat()}, "accepted"),
+    ("pending",  {"day_date": TODAY.isoformat()},                       "pending"),
+    ("rejected", {"time_slot": "14:00 - 16:00"},                        "rejected"),
+])
+def test_moving_an_activity_to_another_day_resets_a_stale_suggestion(auth_client, start, patch, expected_status):
+    trip_id = _swap_trip(auth_client)
+    activity_id = _seed_swap_activity(trip_id, swap_status=start)
+
+    response = auth_client.patch(f"/api/trips/{trip_id}/itinerary/activities/{activity_id}", json=patch)
+
+    assert response.status_code == 200
+    assert _get_activity_row(activity_id).swap_status == expected_status
+
+
+def test_moving_a_pending_activity_to_another_day_marks_its_history_discarded(auth_client):
+    trip_id = _swap_trip(auth_client)
+    activity_id = _seed_swap_activity(trip_id)
+
+    auth_client.patch(
+        f"/api/trips/{trip_id}/itinerary/activities/{activity_id}",
+        json={"day_date": (TODAY + timedelta(days=1)).isoformat()},
+    )
+
+    assert history_rows(activity_id)[0].outcome == "discarded"
+
+
+def test_another_also_excludes_venues_pending_on_other_activities(auth_client, monkeypatch):
+    mock_find = _mock_another(monkeypatch)
+    trip_id = _swap_trip(auth_client)
+    activity_id = _seed_swap_activity(trip_id, name="Walk A")
+    _seed_swap_activity(
+        trip_id, name="Walk B", alternate_name="Natural History Museum",
+    )
+
+    auth_client.post(_swap_url(trip_id, activity_id, "another"))
+
+    assert "Natural History Museum" in mock_find.call_args.kwargs["exclude_names"]

@@ -23,11 +23,11 @@ async def main():
         swapped, tips, reverted = result["swapped"], result["tips"], result["reverted"]
 
         if not swapped and not tips and not reverted:
-            print("No swaps or tips triggered — no un-swapped/fixed outdoor activity is currently affected by any active weather condition.")
+            print("No swap suggestions or tips triggered — no outdoor activity (not already suggested a swap) or fixed outdoor activity is currently affected by any active weather condition.")
             return
 
         if swapped:
-            print(f"Swapped {len(swapped)} activit{'y' if len(swapped) == 1 else 'ies'}:")
+            print(f"Suggested a swap for {len(swapped)} activit{'y' if len(swapped) == 1 else 'ies'}:")
             for s in swapped:
                 print(f"  trip {s['trip_id']}, activity {s['activity_id']}: {s['original_name']} -> {s['alternate_name']} ({s['reason']})")
 

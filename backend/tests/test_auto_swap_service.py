@@ -6,7 +6,7 @@ from sqlalchemy import select
 
 from models.activity import Activity
 from services.auto_swap_service import run_auto_swap
-from tests.conftest import _TestSessionLocal
+from tests.conftest import _TestSessionLocal, history_rows
 
 TODAY = date.today()
 LONDON_COORDS = (51.5074, -0.1278)
@@ -31,6 +31,7 @@ def _add_activity(
     trip_id, activity_type, is_swapped=False, name="Hyde Park Walk", day_date=TODAY, weather_sensitivity="",
     time_slot="10:00 - 12:00", is_fixed=False, alternate_name="", alternate_location="",
     swap_reason="", swap_score_trace=None, lat=51.5073, lng=-0.1657, original_lat=None, original_lng=None,
+    swap_status="", alternate_lat=None, alternate_lng=None, alternate_type="",
 ):
     async def _inner():
         async with _TestSessionLocal() as db:
@@ -42,6 +43,8 @@ def _add_activity(
                 alternate_name=alternate_name, alternate_location=alternate_location,
                 swap_reason=swap_reason, swap_score_trace=swap_score_trace,
                 original_lat=original_lat, original_lng=original_lng,
+                swap_status=swap_status, alternate_lat=alternate_lat, alternate_lng=alternate_lng,
+                alternate_type=alternate_type,
             )
             db.add(activity)
             await db.commit()
@@ -128,18 +131,20 @@ def test_auto_swap_swaps_outdoor_activity_on_rainy_day(auth_client, monkeypatch)
     assert our_swaps[0]["activity_id"] == activity_id
     assert "80.0" in our_swaps[0]["reason"]
 
+    # A suggestion only — the itinerary itself must not change until the user
+    # accepts (see itinerary_service.accept_swap_for_user).
     activity = _get_activity(activity_id)
-    assert activity.is_swapped is True
+    assert activity.swap_status == "pending"
+    assert activity.is_swapped is False
     assert activity.alternate_name == "British Museum"
     assert activity.alternate_location == "Great Russell St"
     assert activity.swap_reason == our_swaps[0]["reason"]
-    # The map pin must move to the alternate's coordinates, not stay at the
-    # rained-out original's — otherwise it silently shows the wrong location
-    # under the new activity's name.
-    assert (activity.lat, activity.lng) == (51.5194, -0.1270)
-    # type must reflect the alternate's real indoor/outdoor value, not stay
-    # "outdoor" (the original) or get assumed "indoor" by a caller instead.
-    assert activity.type == "indoor"
+    # The alternate's pin/type are held aside for accept_swap()...
+    assert (activity.alternate_lat, activity.alternate_lng) == (51.5194, -0.1270)
+    assert activity.alternate_type == "indoor"
+    # ...while the live plan still points at the original.
+    assert (activity.lat, activity.lng) == (51.5073, -0.1657)
+    assert activity.type == "outdoor"
 
 
 def test_auto_swap_is_idempotent(auth_client, monkeypatch):
@@ -504,7 +509,7 @@ def test_auto_swap_stacked_scores_swap_even_when_neither_alone_would(auth_client
     assert our_swaps[0]["activity_id"] == activity_id
 
     activity = _get_activity(activity_id)
-    assert activity.is_swapped is True
+    assert activity.swap_status == "pending"
     assert activity.swap_score_trace is not None
     assert activity.swap_score_trace["scores"]["cold"] == 50
     assert activity.swap_score_trace["scores"]["beach"] == 50
@@ -543,7 +548,7 @@ def test_auto_swap_rain_caused_swap_has_a_score_trace(auth_client, monkeypatch):
     _run_auto_swap()
 
     activity = _get_activity(activity_id)
-    assert activity.is_swapped is True
+    assert activity.swap_status == "pending"
     assert activity.swap_score_trace is not None
     assert activity.swap_score_trace["scores"]["rain"] == 90
 
@@ -814,3 +819,189 @@ def test_auto_swap_revert_is_idempotent_within_a_single_run_and_across_runs(auth
 
     activity = _get_activity(activity_id)
     assert activity.is_swapped is False
+
+
+# ---------------------------------------------------------------------------
+# Suggest-first flow: user outcomes (pending / accepted / rejected) decide
+# what later scheduled runs do.
+# ---------------------------------------------------------------------------
+
+def test_auto_swap_does_not_resuggest_a_rejected_activity(auth_client, monkeypatch):
+    trip_id = _create_trip(auth_client, monkeypatch)
+    activity_id = _add_activity(
+        trip_id, "outdoor", swap_status="rejected", alternate_name="British Museum",
+        alternate_location="Great Russell St",
+    )
+    _mock_weather(monkeypatch)
+    _mock_hourly_weather(monkeypatch)
+    mock_find = _mock_find_alternative(monkeypatch)
+
+    result = _run_auto_swap()
+
+    assert [s for s in result["swapped"] if s["trip_id"] == trip_id] == []
+    assert [c for c in mock_find.call_args_list if c.args[0].id == activity_id] == []
+    assert _get_activity(activity_id).swap_status == "rejected"
+
+
+def test_auto_swap_does_not_resuggest_a_pending_activity(auth_client, monkeypatch):
+    trip_id = _create_trip(auth_client, monkeypatch)
+    activity_id = _add_activity(
+        trip_id, "outdoor", swap_status="pending", alternate_name="British Museum",
+        alternate_location="Great Russell St", alternate_lat=51.5194, alternate_lng=-0.1270,
+        alternate_type="indoor",
+    )
+    _mock_weather(monkeypatch)  # still rainy — suggestion stays
+    _mock_hourly_weather(monkeypatch)
+    mock_find = _mock_find_alternative(monkeypatch)
+
+    result = _run_auto_swap()
+
+    assert [s for s in result["swapped"] if s["trip_id"] == trip_id] == []
+    assert [c for c in mock_find.call_args_list if c.args[0].id == activity_id] == []
+    activity = _get_activity(activity_id)
+    assert activity.swap_status == "pending"
+    assert activity.alternate_name == "British Museum"
+
+
+def test_auto_swap_withdraws_a_pending_suggestion_when_the_weather_clears(auth_client, monkeypatch):
+    trip_id = _create_trip(auth_client, monkeypatch)
+    activity_id = _add_activity(
+        trip_id, "outdoor", swap_status="pending", alternate_name="British Museum",
+        alternate_location="Great Russell St", alternate_lat=51.5194, alternate_lng=-0.1270,
+        alternate_type="indoor", swap_reason="Heavy rain expected (80% chance)",
+    )
+    _mock_weather(monkeypatch, forecast=[{
+        "date": TODAY.isoformat(), "heavy_rain_warning": False, "heavy_rain_probability": 2.0,
+        "temp_min": 12, "temp_max": 20,
+    }])
+    _mock_hourly_weather(monkeypatch)
+    _mock_find_alternative(monkeypatch)
+
+    _run_auto_swap()
+
+    activity = _get_activity(activity_id)
+    assert activity.swap_status == ""
+    assert activity.alternate_name == ""
+    assert activity.alternate_lat is None
+    assert activity.alternate_type == ""
+    assert activity.swap_reason == ""
+    assert activity.is_swapped is False
+
+
+def test_auto_swap_never_reverts_a_swap_the_user_accepted(auth_client, monkeypatch):
+    # Same setup as test_auto_swap_reverts_when_the_contributing_metric_recovers
+    # (which does revert) — the only difference is the user accepted this one.
+    trip_id = _create_trip_ending(auth_client, monkeypatch, days=5)
+    far_out_day = TODAY + timedelta(days=3)
+    activity_id = _add_activity(
+        trip_id, "indoor", name="Hyde Park Walk", day_date=far_out_day, time_slot="12:00 - 14:00",
+        weather_sensitivity="strenuous_outdoor", is_swapped=True, swap_status="accepted",
+        alternate_name="British Museum", alternate_location="Great Russell St",
+        swap_reason="Extreme cold expected (around -12°C) — unsafe for extended outdoor exertion",
+        swap_score_trace={"scores": {"fog_safety": 0, "cold": 80}, "combined": 80, "adjusted": 80},
+        lat=51.5194, lng=-0.1270, original_lat=51.5073, original_lng=-0.1657,
+    )
+    _mock_weather(monkeypatch, forecast=[{
+        "date": far_out_day.isoformat(), "heavy_rain_warning": False, "heavy_rain_probability": 2.0,
+        "temp_min": 5, "temp_max": 15,
+    }])
+    _mock_hourly_weather(monkeypatch)
+
+    result = _run_auto_swap()
+
+    assert [r for r in result["reverted"] if r["trip_id"] == trip_id] == []
+    activity = _get_activity(activity_id)
+    assert activity.is_swapped is True
+    assert activity.swap_status == "accepted"
+    assert (activity.lat, activity.lng) == (51.5194, -0.1270)
+
+
+def test_auto_swap_excludes_other_pending_alternates_from_new_suggestions(auth_client, monkeypatch):
+    trip_id = _create_trip(auth_client, monkeypatch)
+    _add_activity(
+        trip_id, "outdoor", name="Kew Gardens", day_date=TODAY + timedelta(days=1),
+        swap_status="pending", alternate_name="Natural History Museum",
+        alternate_location="Cromwell Rd", alternate_lat=51.4967, alternate_lng=-0.1764,
+        alternate_type="indoor",
+    )
+    activity_id = _add_activity(trip_id, "outdoor")
+    _mock_weather(monkeypatch)
+    _mock_hourly_weather(monkeypatch)
+    mock_find = _mock_find_alternative(monkeypatch)
+
+    _run_auto_swap()
+
+    calls = [c for c in mock_find.call_args_list if c.args[0].id == activity_id]
+    assert len(calls) == 1
+    # Suggesting the same venue twice would collide the moment both are accepted.
+    assert "Natural History Museum" in calls[0].kwargs["exclude_names"]
+
+
+# ---------------------------------------------------------------------------
+# swap_suggestions history written by the weather check
+# ---------------------------------------------------------------------------
+
+def test_auto_swap_records_the_attempt_in_the_history_table(auth_client, monkeypatch):
+    trip_id = _create_trip(auth_client, monkeypatch)
+    activity_id = _add_activity(trip_id, "outdoor")
+    _mock_weather(monkeypatch)
+    _mock_hourly_weather(monkeypatch)
+    _mock_find_alternative(monkeypatch)
+
+    _run_auto_swap()
+
+    rows = history_rows(activity_id)
+    assert len(rows) == 1
+    row = rows[0]
+    assert (row.attempt_number, row.source, row.outcome) == (1, "auto", "pending")
+    assert row.trip_id == trip_id
+    # Snapshot of what was planned, and the place Claude offered — no coordinates.
+    assert (row.original_name, row.original_location, row.original_type) == ("Hyde Park Walk", "Hyde Park", "outdoor")
+    assert row.destination == "London"
+    assert row.day_date == TODAY
+    assert row.time_slot == "10:00 - 12:00"
+    assert (row.alternate_name, row.alternate_location, row.alternate_type) == (
+        "British Museum", "Great Russell St", "indoor",
+    )
+    # Why it was suggested.
+    assert row.rule_id == "rain"
+    assert "80.0" in row.reason
+    assert row.score is not None and row.score >= 50
+    assert row.model == "claude-haiku-4-5"
+    assert row.resolved_at is None and row.reopened_count == 0
+    assert _get_activity(activity_id).swap_attempts == 1
+
+
+def test_auto_swap_does_not_write_history_when_nothing_is_suggested(auth_client, monkeypatch):
+    trip_id = _create_trip(auth_client, monkeypatch)
+    activity_id = _add_activity(trip_id, "outdoor", swap_status="rejected", alternate_name="British Museum")
+    _mock_weather(monkeypatch)
+    _mock_hourly_weather(monkeypatch)
+    _mock_find_alternative(monkeypatch)
+
+    _run_auto_swap()
+
+    assert history_rows(activity_id) == []
+
+
+def test_auto_swap_marks_history_withdrawn_when_the_weather_clears(auth_client, monkeypatch):
+    trip_id = _create_trip(auth_client, monkeypatch)
+    activity_id = _add_activity(trip_id, "outdoor")
+    _mock_hourly_weather(monkeypatch)
+    _mock_find_alternative(monkeypatch)
+
+    _mock_weather(monkeypatch)  # rainy: suggests
+    _run_auto_swap()
+    assert history_rows(activity_id)[0].outcome == "pending"
+
+    _mock_weather(monkeypatch, forecast=[{
+        "date": TODAY.isoformat(), "heavy_rain_warning": False, "heavy_rain_probability": 2.0,
+        "temp_min": 12, "temp_max": 20,
+    }])
+    _run_auto_swap()  # sunny: withdraws
+
+    rows = history_rows(activity_id)
+    assert [(r.attempt_number, r.outcome) for r in rows] == [(1, "withdrawn")]
+    assert rows[0].resolved_at is not None
+    activity = _get_activity(activity_id)
+    assert (activity.swap_status, activity.swap_attempts) == ("", 0)
