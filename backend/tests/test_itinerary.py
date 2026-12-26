@@ -1258,6 +1258,10 @@ def test_update_activity_does_not_reset_swap_state_when_name_location_resubmitte
     assert activity["is_swapped"] is True
     assert activity["alternate_name"] == "Science Museum"
     assert activity["swap_reason"] == "Heavy rain expected (80% chance)"
+    # The original plan must survive — the form resubmits the *alternate* as
+    # name/location, and writing that back would erase what revert restores.
+    assert activity["name"] != "Science Museum"
+    assert activity["location"] != "Exhibition Road"
 
 
 def _mock_tag_claude(monkeypatch, tags=None):
@@ -2138,3 +2142,36 @@ def test_another_also_excludes_venues_pending_on_other_activities(auth_client, m
     auth_client.post(_swap_url(trip_id, activity_id, "another"))
 
     assert "Natural History Museum" in mock_find.call_args.kwargs["exclude_names"]
+
+
+def test_reopen_resolves_the_newest_history_row_even_when_an_older_cycle_had_a_higher_attempt_number(auth_client):
+    """attempt_number restarts at 1 whenever a suggestion cycle is cleared, so
+    ordering by it would reopen (and later accept) the *old* cycle's row."""
+    trip_id = _swap_trip(auth_client)
+    # An earlier cycle that ran to attempt 3 and was rejected, then cleared...
+    activity_id = _seed_swap_activity(trip_id, swap_status="rejected", attempts=3)
+
+    async def _add_newer_cycle_row():
+        async with _TestSessionLocal() as db:
+            old = (await db.execute(
+                select(SwapSuggestion).where(SwapSuggestion.activity_id == activity_id)
+            )).scalar_one()
+            db.add(SwapSuggestion(
+                user_id=old.user_id, trip_id=old.trip_id, activity_id=activity_id,
+                destination=old.destination, day_date=old.day_date, time_slot=old.time_slot,
+                original_name=old.original_name, original_location=old.original_location,
+                original_type=old.original_type, alternate_name="Tate Modern",
+                alternate_location="Bankside", alternate_type="indoor", reason=old.reason,
+                rule_id="rain", score=90.0, model="claude-haiku-4-5",
+                attempt_number=1, source="auto", outcome="rejected",
+            ))
+            await db.commit()
+    # ...then a newer cycle, whose attempt 1 was also rejected.
+    asyncio.run(_add_newer_cycle_row())
+
+    assert auth_client.post(_swap_url(trip_id, activity_id, "reopen")).status_code == 200
+    assert auth_client.post(_swap_url(trip_id, activity_id, "accept")).status_code == 200
+
+    newer, older = history_rows(activity_id)  # ordered by attempt_number: 1, then 3
+    assert (newer.alternate_name, newer.outcome, newer.reopened_count) == ("Tate Modern", "accepted", 1)
+    assert (older.attempt_number, older.outcome, older.reopened_count) == (3, "rejected", 0)

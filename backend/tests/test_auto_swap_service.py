@@ -1,7 +1,9 @@
 import asyncio
+import threading
 from datetime import date, timedelta
 from unittest.mock import AsyncMock
 
+import pytest
 from sqlalchemy import select
 
 from models.activity import Activity
@@ -1005,3 +1007,110 @@ def test_auto_swap_marks_history_withdrawn_when_the_weather_clears(auth_client, 
     assert rows[0].resolved_at is not None
     activity = _get_activity(activity_id)
     assert (activity.swap_status, activity.swap_attempts) == ("", 0)
+
+
+def _change_activity_elsewhere(activity_id, **fields):
+    """Another request (the user clicking, editing) landing mid-run. Runs on its
+    own thread + event loop so it can be called from inside the running job."""
+    async def _inner():
+        async with _TestSessionLocal() as db:
+            activity = (await db.execute(select(Activity).where(Activity.id == activity_id))).scalar_one()
+            for key, value in fields.items():
+                setattr(activity, key, value)
+            await db.commit()
+    thread = threading.Thread(target=lambda: asyncio.run(_inner()))
+    thread.start()
+    thread.join()
+
+
+def test_auto_swap_does_not_withdraw_a_suggestion_the_user_accepted_mid_run(auth_client, monkeypatch):
+    """The pending list is read before slow Claude calls; withdrawing from that
+    stale copy would wipe the venue off an activity the user just accepted."""
+    trip_id = _create_trip(auth_client, monkeypatch)
+    activity_id = _add_activity(
+        trip_id, "outdoor", swap_status="pending", alternate_name="British Museum",
+        alternate_location="Great Russell St", alternate_lat=51.5194, alternate_lng=-0.1270,
+        alternate_type="indoor", swap_reason="Heavy rain expected (80% chance)",
+    )
+    _mock_weather(monkeypatch, forecast=[{
+        "date": TODAY.isoformat(), "heavy_rain_warning": False, "heavy_rain_probability": 2.0,
+        "temp_min": 12, "temp_max": 20,
+    }])
+    _mock_hourly_weather(monkeypatch)
+    _mock_find_alternative(monkeypatch)
+
+    import services.auto_swap_service as module
+    real_evaluate, accepted = module._evaluate_activity, []
+
+    def accept_then_report_clear(forecast_day, activity, hourly):
+        if activity.id == activity_id and not accepted:
+            accepted.append(True)
+            _change_activity_elsewhere(activity_id, swap_status="accepted", is_swapped=True)
+            return None  # the weather has cleared
+        return real_evaluate(forecast_day, activity, hourly)
+    monkeypatch.setattr(module, "_evaluate_activity", accept_then_report_clear)
+
+    _run_auto_swap()
+
+    activity = _get_activity(activity_id)
+    assert (activity.swap_status, activity.is_swapped) == ("accepted", True)
+    assert activity.alternate_name == "British Museum"
+
+
+def test_auto_swap_does_not_erase_a_rejection_made_mid_run(auth_client, monkeypatch):
+    trip_id = _create_trip(auth_client, monkeypatch)
+    activity_id = _add_activity(
+        trip_id, "outdoor", swap_status="pending", alternate_name="British Museum",
+        alternate_location="Great Russell St", alternate_type="indoor",
+        swap_reason="Heavy rain expected (80% chance)",
+    )
+    _mock_weather(monkeypatch, forecast=[{
+        "date": TODAY.isoformat(), "heavy_rain_warning": False, "heavy_rain_probability": 2.0,
+        "temp_min": 12, "temp_max": 20,
+    }])
+    _mock_hourly_weather(monkeypatch)
+    _mock_find_alternative(monkeypatch)
+
+    import services.auto_swap_service as module
+    real_evaluate, rejected = module._evaluate_activity, []
+
+    def reject_then_report_clear(forecast_day, activity, hourly):
+        if activity.id == activity_id and not rejected:
+            rejected.append(True)
+            _change_activity_elsewhere(activity_id, swap_status="rejected")
+            return None
+        return real_evaluate(forecast_day, activity, hourly)
+    monkeypatch.setattr(module, "_evaluate_activity", reject_then_report_clear)
+
+    _run_auto_swap()
+
+    assert _get_activity(activity_id).swap_status == "rejected"
+
+
+def _find_alternative_that_changes_activity(monkeypatch, activity_id, **fields):
+    """A Claude call during which the user edits the activity."""
+    async def _find(*args, **kwargs):
+        _change_activity_elsewhere(activity_id, **fields)
+        return {"name": "British Museum", "location": "Great Russell St",
+                "lat": 51.5194, "lng": -0.1270, "type": "indoor"}
+    monkeypatch.setattr("services.auto_swap_service.swap_service.find_alternative_activity", _find)
+
+
+@pytest.mark.parametrize("edit", [
+    {"is_fixed": True},                                  # marked as already booked
+    {"day_date": TODAY + timedelta(days=1)},              # moved to another day
+    {"name": "Kew Gardens"},                              # renamed
+])
+def test_auto_swap_skips_an_activity_the_user_edited_while_claude_was_thinking(auth_client, monkeypatch, edit):
+    trip_id = _create_trip(auth_client, monkeypatch)
+    activity_id = _add_activity(trip_id, "outdoor")
+    _mock_weather(monkeypatch)
+    _mock_hourly_weather(monkeypatch)
+    _find_alternative_that_changes_activity(monkeypatch, activity_id, **edit)
+
+    _run_auto_swap()
+
+    activity = _get_activity(activity_id)
+    assert activity.swap_status == ""
+    assert activity.alternate_name == ""
+    assert history_rows(activity_id) == []

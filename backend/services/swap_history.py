@@ -51,11 +51,13 @@ async def resolve_open(db: AsyncSession, activity_id: int | None, outcome: str) 
 
 async def reopen_latest_rejected(db: AsyncSession, activity_id: int | None) -> None:
     """A rejected suggestion the user brought back ("Suggest again") — same
-    row goes pending again, with reopened_count recording the change of mind."""
+    row goes pending again, with reopened_count recording the change of mind.
+    Newest by id, not by attempt_number: that number restarts at 1 whenever a
+    suggestion cycle is cleared, so an older cycle's row can outrank a newer one."""
     result = await db.execute(
         select(SwapSuggestion)
         .where(SwapSuggestion.activity_id == activity_id, SwapSuggestion.outcome == "rejected")
-        .order_by(SwapSuggestion.attempt_number.desc(), SwapSuggestion.id.desc())
+        .order_by(SwapSuggestion.id.desc())
         .limit(1)
     )
     row = result.scalar_one_or_none()
@@ -66,10 +68,11 @@ async def reopen_latest_rejected(db: AsyncSession, activity_id: int | None) -> N
 
 
 async def latest_row(db: AsyncSession, activity_id: int | None) -> SwapSuggestion | None:
+    """Most recent row by id (attempt_number restarts each cycle, see above)."""
     result = await db.execute(
         select(SwapSuggestion)
         .where(SwapSuggestion.activity_id == activity_id)
-        .order_by(SwapSuggestion.attempt_number.desc(), SwapSuggestion.id.desc())
+        .order_by(SwapSuggestion.id.desc())
         .limit(1)
     )
     return result.scalar_one_or_none()

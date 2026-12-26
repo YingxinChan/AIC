@@ -2481,8 +2481,8 @@ function pendingSwapActivity(overrides = {}) {
 }
 
 function mockItineraryWith(...activities) {
-  getTrip.mockResolvedValue({ destination: 'London', start_date: '2026-08-01', end_date: '2026-08-01' })
-  getItinerary.mockResolvedValue({ days: [{ date: '2026-08-01', activities }] })
+  getTrip.mockResolvedValue({ destination: 'London', start_date: '2099-01-01', end_date: '2099-01-01' })
+  getItinerary.mockResolvedValue({ days: [{ date: '2099-01-01', activities }] })
 }
 
 test('shows the suggestion with Accept and Reject buttons only for a pending swap', async () => {
@@ -2510,7 +2510,7 @@ test('shows the suggestion with Accept and Reject buttons only for a pending swa
 test('Accept applies the swap: shows the alternate and the normal Swapped badge, and no more buttons', async () => {
   mockItineraryWith(pendingSwapActivity())
   acceptSwap.mockResolvedValue({
-    days: [{ date: '2026-08-01', activities: [
+    days: [{ date: '2099-01-01', activities: [
       pendingSwapActivity({ type: 'indoor', is_swapped: true, swap_status: 'accepted', lat: 51.5194, lng: -0.127 }),
     ] }],
   })
@@ -2530,7 +2530,7 @@ test('Accept applies the swap: shows the alternate and the normal Swapped badge,
 test('Reject keeps the original plan and shows the declined note', async () => {
   mockItineraryWith(pendingSwapActivity())
   rejectSwap.mockResolvedValue({
-    days: [{ date: '2026-08-01', activities: [pendingSwapActivity({ swap_status: 'rejected' })] }],
+    days: [{ date: '2099-01-01', activities: [pendingSwapActivity({ swap_status: 'rejected' })] }],
   })
   renderAt(1)
 
@@ -2557,7 +2557,7 @@ test('disables the swap buttons while a response is in flight, so a double-click
   fireEvent.click(accept)
   expect(acceptSwap).toHaveBeenCalledTimes(1)
 
-  resolveAccept({ days: [{ date: '2026-08-01', activities: [pendingSwapActivity({ is_swapped: true, swap_status: 'accepted' })] }] })
+  resolveAccept({ days: [{ date: '2099-01-01', activities: [pendingSwapActivity({ is_swapped: true, swap_status: 'accepted' })] }] })
   expect(await screen.findByText('Swapped')).toBeInTheDocument()
 })
 
@@ -2568,7 +2568,7 @@ test('a 409 shows the reason and reloads the itinerary so stale buttons disappea
 
   // The reload returns the truth: someone already rejected it elsewhere.
   getItinerary.mockResolvedValue({
-    days: [{ date: '2026-08-01', activities: [pendingSwapActivity({ swap_status: 'rejected' })] }],
+    days: [{ date: '2099-01-01', activities: [pendingSwapActivity({ swap_status: 'rejected' })] }],
   })
   await userEvent.click(await screen.findByRole('button', { name: 'Accept swap for Hyde Park Walk' }))
 
@@ -2610,7 +2610,7 @@ test('shows "Suggest another" and the attempt count only while attempts remain',
 test('Suggest another swaps in the new venue and bumps the attempt count', async () => {
   mockItineraryWith(pendingSwapActivity())
   suggestAnotherSwap.mockResolvedValue({
-    days: [{ date: '2026-08-01', activities: [
+    days: [{ date: '2099-01-01', activities: [
       pendingSwapActivity({ alternate_name: 'Science Museum', alternate_location: 'Exhibition Rd', swap_attempts: 2 }),
     ] }],
   })
@@ -2642,14 +2642,14 @@ test('shows a loading label and locks every swap button while Claude finds anoth
   fireEvent.click(loading)
   expect(suggestAnotherSwap).toHaveBeenCalledTimes(1)
 
-  resolveAnother({ days: [{ date: '2026-08-01', activities: [pendingSwapActivity({ swap_attempts: 2 })] }] })
+  resolveAnother({ days: [{ date: '2099-01-01', activities: [pendingSwapActivity({ swap_attempts: 2 })] }] })
   await waitFor(() => expect(screen.getByRole('button', { name: 'Accept swap for Hyde Park Walk' })).toBeEnabled())
 })
 
 test('the Suggest another button disappears once the last attempt is reached', async () => {
   mockItineraryWith(pendingSwapActivity({ swap_attempts: 2 }))
   suggestAnotherSwap.mockResolvedValue({
-    days: [{ date: '2026-08-01', activities: [
+    days: [{ date: '2099-01-01', activities: [
       pendingSwapActivity({ alternate_name: 'V&A Museum', swap_attempts: 3, can_suggest_another: false }),
     ] }],
   })
@@ -2687,7 +2687,7 @@ test('a 409 on Suggest another reloads the itinerary so the card shows the truth
   renderAt(1)
 
   getItinerary.mockResolvedValue({
-    days: [{ date: '2026-08-01', activities: [pendingSwapActivity({ swap_status: 'rejected', can_suggest_another: false })] }],
+    days: [{ date: '2099-01-01', activities: [pendingSwapActivity({ swap_status: 'rejected', can_suggest_another: false })] }],
   })
   await userEvent.click(await screen.findByRole('button', { name: 'Suggest another swap for Hyde Park Walk' }))
 
@@ -2698,7 +2698,7 @@ test('a 409 on Suggest another reloads the itinerary so the card shows the truth
 test('a declined suggestion offers "Suggest again", which brings the buttons back', async () => {
   mockItineraryWith(pendingSwapActivity({ swap_status: 'rejected', can_suggest_another: false }))
   reopenSwap.mockResolvedValue({
-    days: [{ date: '2026-08-01', activities: [pendingSwapActivity()] }],
+    days: [{ date: '2099-01-01', activities: [pendingSwapActivity()] }],
   })
   renderAt(1)
 
@@ -2722,4 +2722,56 @@ test('"Suggest again" is not offered on activities that were never suggested or 
   await screen.findByText('Tate Modern')
   expect(screen.queryByRole('button', { name: /Suggest again/ })).not.toBeInTheDocument()
   expect(screen.queryByRole('button', { name: /Suggest another/ })).not.toBeInTheDocument()
+})
+
+test('offers no swap buttons for a day that has already passed', async () => {
+  // Past days only ever 409 on the server, so the card shouldn't offer them.
+  getTrip.mockResolvedValue({ destination: 'London', start_date: '2026-08-01', end_date: '2026-08-01' })
+  getItinerary.mockResolvedValue({
+    days: [{
+      date: '2026-08-01',
+      activities: [
+        pendingSwapActivity({ id: 1, name: 'Hyde Park Walk' }),
+        mockGeneratedActivity({ id: 3, name: 'Kew Gardens', swap_status: 'rejected' }),
+      ],
+    }],
+  })
+  renderAt(1)
+
+  await screen.findByText('Hyde Park Walk')
+  expect(screen.queryByText(/Suggested change:/)).not.toBeInTheDocument()
+  expect(screen.queryByRole('button', { name: /swap for|Suggest again/i })).not.toBeInTheDocument()
+  expect(screen.queryByText(/Suggested swap declined/)).not.toBeInTheDocument()
+})
+
+test('a slow "Suggest another" response is ignored once the user has switched to another trip', async () => {
+  const trip1 = { days: [{ date: '2099-01-01', activities: [pendingSwapActivity({ id: 1, name: 'Hyde Park Walk' })] }] }
+  const trip2 = { days: [{ date: '2099-01-01', activities: [mockGeneratedActivity({ id: 9, name: 'Tate Modern' })] }] }
+  getTrip.mockResolvedValue({ destination: 'London', start_date: '2099-01-01', end_date: '2099-01-01' })
+  getItinerary.mockImplementation(async (id) => (String(id) === '2' ? trip2 : trip1))
+  let resolveAnother
+  suggestAnotherSwap.mockReturnValue(new Promise((resolve) => { resolveAnother = resolve }))
+
+  function SwitchTrip() {
+    const navigate = useNavigate()
+    return <button onClick={() => navigate('/trips/2')}>Go to trip 2</button>
+  }
+  render(
+    <MemoryRouter initialEntries={['/trips/1']}>
+      <Routes>
+        <Route path="/trips/:tripId" element={<><ItineraryPage /><SwitchTrip /></>} />
+      </Routes>
+    </MemoryRouter>
+  )
+
+  await userEvent.click(await screen.findByRole('button', { name: 'Suggest another swap for Hyde Park Walk' }))
+  await userEvent.click(screen.getByRole('button', { name: 'Go to trip 2' }))
+  expect(await screen.findByText('Tate Modern')).toBeInTheDocument()
+
+  // Trip 1's answer finally arrives — it must not replace trip 2's itinerary.
+  resolveAnother({ days: [{ date: '2099-01-01', activities: [pendingSwapActivity({ id: 1, name: 'Camden Market Stroll' })] }] })
+  await new Promise((r) => setTimeout(r, 0))
+
+  expect(screen.getByText('Tate Modern')).toBeInTheDocument()
+  expect(screen.queryByText('Camden Market Stroll')).not.toBeInTheDocument()
 })

@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { acceptSwap, rejectSwap, suggestAnotherSwap, reopenSwap, getItinerary } from './itineraryApi'
 
 const REQUESTS = {
@@ -26,6 +26,11 @@ export function useSwapResponse({ tripId, setItinerary, toast, setItineraryNotic
   // clicked one swaps its label for a loading message.
   const [respondingActivityId, setRespondingActivityId] = useState(null)
   const [respondingAction, setRespondingAction] = useState(null)
+  // "Suggest another" waits on Claude for up to ~30s. If the user switches trips
+  // meanwhile, the response belongs to the old trip and must not be painted
+  // onto the new trip's page.
+  const currentTripId = useRef(tripId)
+  currentTripId.current = tripId
 
   const respondToSwap = async (activity, action) => {
     if (respondingActivityId !== null) return
@@ -33,9 +38,11 @@ export function useSwapResponse({ tripId, setItinerary, toast, setItineraryNotic
     setRespondingAction(action)
     try {
       const updated = await REQUESTS[action](tripId, activity.id)
+      if (currentTripId.current !== tripId) return
       setItinerary(updated)
       toast.show(SUCCESS_MESSAGES[action])
     } catch (err) {
+      if (currentTripId.current !== tripId) return
       setItineraryNotice(err.response?.data?.detail || 'That didn’t go through — try again.')
       // 404/409 means the suggestion is gone or already handled elsewhere
       // (another tab, a regenerate, an edit) — reload so the card shows the
@@ -43,14 +50,16 @@ export function useSwapResponse({ tripId, setItinerary, toast, setItineraryNotic
       // changes nothing, so the existing suggestion and buttons stay as they are.
       if ([404, 409].includes(err.response?.status)) {
         try {
-          setItinerary(await getItinerary(tripId))
+          const fresh = await getItinerary(tripId)
+          if (currentTripId.current === tripId) setItinerary(fresh)
         } catch {
           // keep the notice above; the next page load will resync
         }
       }
+    } finally {
+      setRespondingActivityId(null)
+      setRespondingAction(null)
     }
-    setRespondingActivityId(null)
-    setRespondingAction(null)
   }
 
   return {

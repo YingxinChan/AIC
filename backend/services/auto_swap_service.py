@@ -298,9 +298,19 @@ async def run_auto_swap(db: AsyncSession) -> dict:
             # museum" for a day that's now sunny would just be noise.
             for activity in pending_by_date.get(forecast_day["date"], []):
                 if _evaluate_activity(forecast_day, activity, hourly_for_day) is None:
+                    # This list was read before the slow Claude calls for earlier
+                    # days/trips, so the user may have accepted or rejected since.
+                    # Re-read under a row lock and only withdraw what is still
+                    # pending — otherwise we'd wipe the venue off an accepted swap
+                    # or erase a rejection.
+                    await db.refresh(activity, with_for_update=True)
+                    if activity.swap_status != "pending":
+                        await db.commit()  # release the lock; nothing to change
+                        continue
+                    stale_alternate = activity.alternate_name
                     await swap_service.withdraw_suggestion(db, activity, "withdrawn")
                     await db.commit()
-                    planned_names.discard(activity.alternate_name)
+                    planned_names.discard(stale_alternate)
 
             # Revert candidates checked before new swaps below — reuses the
             # same forecast_day/hourly_for_day already fetched for this
@@ -370,6 +380,7 @@ async def run_auto_swap(db: AsyncSession) -> dict:
                     # plan is now, even once the row's alternate_* is filled.
                     original_name = activity.name
                     original_location = activity.location
+                    original_day = activity.day_date
 
                     print(f"[auto_swap] trip {trip.id} activity {activity.id}: asking Claude for an alternative...", flush=True)
                     alternate = await swap_service.find_alternative_activity(
@@ -378,8 +389,16 @@ async def run_auto_swap(db: AsyncSession) -> dict:
                     print(f"[auto_swap] trip {trip.id} activity {activity.id}: got alternative", flush=True)
                     # The user may have responded (or edited the activity) while
                     # Claude was thinking — only suggest onto a still-untouched row.
-                    await db.refresh(activity)
-                    if activity.swap_status != "" or activity.is_swapped:
+                    await db.refresh(activity, with_for_update=True)
+                    if (
+                        activity.swap_status != "" or activity.is_swapped
+                        or activity.is_fixed or activity.day_date != original_day
+                        or activity.name != original_name or activity.location != original_location
+                    ):
+                        # Responded to, booked (fixed), moved, or renamed while
+                        # Claude was thinking — the weather reason no longer
+                        # describes this activity. Release the lock and skip.
+                        await db.commit()
                         continue
                     await swap_service.suggest_swap(
                         db, activity, alternate, reason, evaluation["score_trace"],

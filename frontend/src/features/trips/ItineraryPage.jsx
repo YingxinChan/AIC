@@ -836,6 +836,9 @@ export default function ItineraryPage() {
   const destNow = new Date(Date.now() + (forecastDay?.utc_offset_seconds ?? 0) * 1000)
   const todayStr = destNow.toISOString().split('T')[0]
   const isToday = selectedDate === todayStr
+  // Swap suggestions on a day that has passed are moot — the server rejects
+  // every response with a 409, so don't offer buttons that can only fail.
+  const isPastDay = selectedDate < todayStr
 
   // "YYYY-MM-DDTHH" prefix for the destination's current local hour, used to
   // highlight the matching card in the hourly strip below.
@@ -2054,7 +2057,7 @@ export default function ItineraryPage() {
                           <p className="text-sm text-ink-muted">{activity.time_slot}</p>
                           <p className="text-sm text-ink-muted">{activity.location}</p>
                           <p className="text-sm text-ink-muted">{activity.description}</p>
-                          {activity.swap_status === 'pending' && (
+                          {activity.swap_status === 'pending' && !isPastDay && (
                             <div className="mt-3 rounded-xl bg-amber-50 ring-1 ring-amber-200 p-3.5">
                               <p className="flex items-start gap-2 text-sm text-ink">
                                 <CloudRain size={15} className="text-amber-500 shrink-0 mt-0.5" />
@@ -2104,7 +2107,7 @@ export default function ItineraryPage() {
                               </div>
                             </div>
                           )}
-                          {activity.swap_status === 'rejected' && (
+                          {activity.swap_status === 'rejected' && !isPastDay && (
                             <div className="flex flex-wrap items-center gap-2 mt-2">
                               <p className="text-xs text-ink-muted">Suggested swap declined</p>
                               <Button

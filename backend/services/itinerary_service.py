@@ -608,6 +608,12 @@ async def update_activity(
         ("name" in data and data["name"] != current_name)
         or ("location" in data and data["location"] != current_location)
     )
+    # Resubmitted unchanged on a swapped activity, name/location hold the
+    # *alternate* — writing them back would overwrite the original plan with
+    # the replacement (and break revert). Not a rename, so don't touch them.
+    if activity.is_swapped and not identity_changed:
+        data.pop("name", None)
+        data.pop("location", None)
     # Also drops a pending/rejected/accepted swap outcome: the user replaced
     # the plan themselves, so a stale suggestion (or a "declined" record that
     # would block a fresh one) no longer describes this activity.
