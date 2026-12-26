@@ -85,16 +85,20 @@ def _check_revert(forecast_day: dict, activity: Activity, hourly: list[dict] | N
 
 
 async def run_auto_swap(db: AsyncSession) -> dict:
-    """Re-check weather for upcoming/active trips and auto-swap outdoor
-    activities affected by a combined rain/cold/heat/UV/fog/wind/
+    """Re-check weather for upcoming/active trips and *suggest* a swap for
+    outdoor activities affected by a combined rain/cold/heat/UV/fog/wind/
     beach-safety score crossing SWAP_THRESHOLD (see
-    services/weather_rules.py's score_activity()) for a suitable
-    alternative. A combined score in the advisory band (at or above
+    services/weather_rules.py's score_activity()). The suggestion is stored
+    as swap_status="pending" with a Claude-picked alternative; the itinerary
+    only changes when the user accepts it (services/itinerary_service.py's
+    accept_swap_for_user). Rejected and pending activities are skipped on
+    later runs, and a pending suggestion is withdrawn if the weather clears.
+    Keys below still say "swapped" for the suggested activities. A combined score in the advisory band (at or above
     ADVISORY_THRESHOLD but below SWAP_THRESHOLD) produces a tip instead of a
     swap, same as a *fixed* activity affected by anything at or above the
     advisory threshold.
 
-    Also reverts a previously-swapped activity once the weather that caused
+    Also reverts a previously auto-applied (legacy) swap once the weather that caused
     it clears — see _check_revert — but only once it's at least 24h out (no
     flip-flopping right before the activity happens).
 
@@ -184,6 +188,9 @@ async def run_auto_swap(db: AsyncSession) -> dict:
                 Activity.type == "outdoor",
                 Activity.is_swapped.is_(False),
                 Activity.is_fixed.is_(False),
+                # Never suggested — a pending suggestion is awaiting the
+                # user, and a rejected one must not come back every run.
+                Activity.swap_status == "",
                 Activity.day_date >= window_start,
                 Activity.day_date <= window_end,
             )
@@ -223,6 +230,9 @@ async def run_auto_swap(db: AsyncSession) -> dict:
                 Activity.trip_id == trip.id,
                 Activity.is_swapped.is_(True),
                 Activity.is_fixed.is_(False),
+                # A swap the user accepted is their choice — never silently
+                # undone. Only legacy auto-applied swaps (status "") revert.
+                Activity.swap_status != "accepted",
                 Activity.day_date >= window_start,
                 Activity.day_date <= window_end,
             )
@@ -231,24 +241,42 @@ async def run_auto_swap(db: AsyncSession) -> dict:
         for activity in revert_result.scalars().all():
             revert_candidates_by_date.setdefault(activity.day_date.isoformat(), []).append(activity)
 
+        # Suggestions still awaiting the user — withdrawn below if the
+        # weather that prompted them clears before they respond.
+        pending_result = await db.execute(
+            select(Activity).where(
+                Activity.trip_id == trip.id,
+                Activity.swap_status == "pending",
+                Activity.day_date >= window_start,
+                Activity.day_date <= window_end,
+            )
+        )
+        pending_by_date: dict[str, list[Activity]] = {}
+        for activity in pending_result.scalars().all():
+            pending_by_date.setdefault(activity.day_date.isoformat(), []).append(activity)
+
         # Everything actually happening elsewhere on this trip right now — the
         # current plan for a day is its alternate_name once swapped, not the
         # original name. Passed to find_alternative_activity so it doesn't
         # suggest something already scheduled on another day, and grown as
         # swaps happen below so two swaps in the same run don't collide either.
         all_activities_result = await db.execute(select(Activity).where(Activity.trip_id == trip.id))
-        planned_names = {
-            (a.alternate_name if a.is_swapped else a.name)
-            for a in all_activities_result.scalars().all()
-            if (a.alternate_name if a.is_swapped else a.name)
-        }
+        planned_names = set()
+        for a in all_activities_result.scalars().all():
+            current = a.alternate_name if a.is_swapped else a.name
+            if current:
+                planned_names.add(current)
+            # A pending suggestion isn't planned yet, but suggesting the same
+            # venue twice would collide the moment the user accepts both.
+            if a.swap_status == "pending" and a.alternate_name:
+                planned_names.add(a.alternate_name)
 
         for forecast_day in forecast_days:
             hourly_for_day = hourly_by_date.get(forecast_day["date"])
 
             # Fixed activities affected by anything at or above the advisory
             # threshold get a tip instead of a swap — no Claude call, no
-            # apply_swap, no is_swapped mutation. Checked before the
+            # suggest_swap, no is_swapped mutation. Checked before the
             # swappable-activities early-exit below, so a day with only a
             # fixed activity (no swap candidates at all) still gets its tip.
             for activity in fixed_activities_by_date.get(forecast_day["date"], []):
@@ -264,6 +292,25 @@ async def run_auto_swap(db: AsyncSession) -> dict:
                         "name": activity.name,
                         "location": activity.location,
                     })
+
+            # Withdraw a pending suggestion once the weather that prompted it
+            # is no longer even advisory-worthy — offering "swap the rained-out
+            # museum" for a day that's now sunny would just be noise.
+            for activity in pending_by_date.get(forecast_day["date"], []):
+                if _evaluate_activity(forecast_day, activity, hourly_for_day) is None:
+                    # This list was read before the slow Claude calls for earlier
+                    # days/trips, so the user may have accepted or rejected since.
+                    # Re-read under a row lock and only withdraw what is still
+                    # pending — otherwise we'd wipe the venue off an accepted swap
+                    # or erase a rejection.
+                    await db.refresh(activity, with_for_update=True)
+                    if activity.swap_status != "pending":
+                        await db.commit()  # release the lock; nothing to change
+                        continue
+                    stale_alternate = activity.alternate_name
+                    await swap_service.withdraw_suggestion(db, activity, "withdrawn")
+                    await db.commit()
+                    planned_names.discard(stale_alternate)
 
             # Revert candidates checked before new swaps below — reuses the
             # same forecast_day/hourly_for_day already fetched for this
@@ -329,18 +376,33 @@ async def run_auto_swap(db: AsyncSession) -> dict:
 
                 reason = evaluation["reason"]
                 try:
-                    # Captured before apply_swap mutates the row, so the
-                    # digest email can show what the plan used to be.
+                    # Captured up front so the digest email can show what the
+                    # plan is now, even once the row's alternate_* is filled.
                     original_name = activity.name
                     original_location = activity.location
+                    original_day = activity.day_date
 
                     print(f"[auto_swap] trip {trip.id} activity {activity.id}: asking Claude for an alternative...", flush=True)
                     alternate = await swap_service.find_alternative_activity(
                         activity, trip, reason, exclude_names=list(planned_names)
                     )
                     print(f"[auto_swap] trip {trip.id} activity {activity.id}: got alternative", flush=True)
-                    await swap_service.apply_swap(
-                        db, activity, alternate, reason, evaluation["score_trace"]
+                    # The user may have responded (or edited the activity) while
+                    # Claude was thinking — only suggest onto a still-untouched row.
+                    await db.refresh(activity, with_for_update=True)
+                    if (
+                        activity.swap_status != "" or activity.is_swapped
+                        or activity.is_fixed or activity.day_date != original_day
+                        or activity.name != original_name or activity.location != original_location
+                    ):
+                        # Responded to, booked (fixed), moved, or renamed while
+                        # Claude was thinking — the weather reason no longer
+                        # describes this activity. Release the lock and skip.
+                        await db.commit()
+                        continue
+                    await swap_service.suggest_swap(
+                        db, activity, alternate, reason, evaluation["score_trace"],
+                        trip=trip, source="auto", rule_id=evaluation["rule_id"],
                     )
                     planned_names.add(alternate["name"])
                     swapped.append({

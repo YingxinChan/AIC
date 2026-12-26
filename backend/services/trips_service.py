@@ -6,7 +6,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from models.trip import Trip
-from services import geocoding_service
+from services import geocoding_service, swap_history
 
 VALID_LEGS = ("arrival", "departure")
 
@@ -82,6 +82,7 @@ async def get_trip(db: AsyncSession, trip_id: int, user_id: int) -> dict:
 
 async def delete_trip(db: AsyncSession, trip_id: int, user_id: int) -> None:
     trip = await _get_owned_trip(db, trip_id, user_id)
+    await swap_history.discard_open_for_trip(db, trip_id)
     await db.delete(trip)
     await db.commit()
 
