@@ -53,6 +53,101 @@ def test_prompt_excludes_other_planned_activities(monkeypatch):
     assert "Do not suggest" in prompt
 
 
+def _system_prompt(mock_client):
+    return mock_client.messages.create.call_args.kwargs["system"]
+
+
+def test_prompt_names_declined_venues_for_suggest_another(monkeypatch):
+    mock_client = _mock_claude(monkeypatch)
+
+    asyncio.run(swap_service.find_alternative_activity(
+        _activity(), _trip(), "Heavy rain expected (80% chance)",
+        exclude_names=["British Museum", "Science Museum", "Tower of London"],
+        declined_names=["British Museum", "Science Museum"],
+    ))
+
+    prompt = mock_client.messages.create.call_args.kwargs["messages"][0]["content"]
+    assert "declined: British Museum, Science Museum" in prompt
+    # The rest of the trip is still excluded too, not only the declined ones.
+    assert "Tower of London" in prompt
+    assert swap_service.DECLINED_GUIDANCE in _system_prompt(mock_client)
+
+
+def test_suggest_another_prompt_keeps_every_original_requirement(monkeypatch):
+    # Asking for "different" must not loosen the base rules: still nearby the
+    # original, same time slot, a real venue in the destination, indoor for
+    # general weather. The declined text is appended after, never in place.
+    normal = _mock_claude(monkeypatch)
+    asyncio.run(swap_service.find_alternative_activity(_activity(), _trip(), "Heavy rain expected (80% chance)"))
+    base_system = _system_prompt(normal)
+
+    another = _mock_claude(monkeypatch)
+    asyncio.run(swap_service.find_alternative_activity(
+        _activity(), _trip(), "Heavy rain expected (80% chance)", declined_names=["British Museum"],
+    ))
+    system = _system_prompt(another)
+
+    assert system.startswith(base_system)
+    assert system == base_system + swap_service.DECLINED_GUIDANCE
+    for requirement in ("reasonably close to the original activity's location", "same time slot",
+                        "real place actually located in London", "Choose indoor if the problem is weather generally"):
+        assert requirement in system
+    guidance = swap_service.DECLINED_GUIDANCE
+    assert "Every requirement above still applies unchanged" in guidance
+    assert "reasonably close to the original activity's location" in guidance
+    assert "different part of the city" not in guidance
+
+
+def test_suggest_another_request_is_built_from_the_original_activity_not_the_last_suggestion(monkeypatch):
+    # "Nearby" and "same time slot" must stay anchored to the ORIGINAL
+    # activity: name/location are never overwritten by a swap, so even after
+    # several rounds the request still names the original place, slot, reason
+    # and destination — the previous suggestion only appears as "declined".
+    mock_client = _mock_claude(monkeypatch)
+    activity = _activity(
+        name="Camden Market Stroll", location="Camden Market, London", time_slot="15:00 - 17:00",
+        alternate_name="Camden Arts Centre", alternate_location="Arkwright Rd, London",
+    )
+
+    asyncio.run(swap_service.find_alternative_activity(
+        activity, _trip(destination="London"), "Heavy rain expected (80% chance)",
+        exclude_names=["Camden Arts Centre"], declined_names=["Camden Arts Centre"],
+    ))
+
+    prompt = mock_client.messages.create.call_args.kwargs["messages"][0]["content"]
+    assert prompt.startswith(
+        'The activity "Camden Market Stroll" at "Camden Market, London" (time slot 15:00 - 17:00) '
+        'is affected by this: Heavy rain expected (80% chance). Suggest one real alternative '
+        'nearby in London that avoids this specific problem.'
+    )
+    assert "Arkwright Rd" not in prompt  # the last suggestion's address is never used as the anchor
+    assert "declined: Camden Arts Centre" in prompt
+
+
+def test_first_suggestion_prompt_has_no_declined_text(monkeypatch):
+    mock_client = _mock_claude(monkeypatch)
+
+    asyncio.run(swap_service.find_alternative_activity(
+        _activity(), _trip(), "Heavy rain expected (80% chance)", exclude_names=["Tower of London"],
+    ))
+
+    prompt = mock_client.messages.create.call_args.kwargs["messages"][0]["content"]
+    assert "declined" not in prompt
+    assert swap_service.DECLINED_GUIDANCE not in _system_prompt(mock_client)
+
+
+def test_declined_names_never_include_the_activity_being_swapped_itself(monkeypatch):
+    mock_client = _mock_claude(monkeypatch)
+
+    asyncio.run(swap_service.find_alternative_activity(
+        _activity(name="Hyde Park Walk"), _trip(), "Heavy rain expected (80% chance)",
+        declined_names=["Hyde Park Walk"],
+    ))
+
+    prompt = mock_client.messages.create.call_args.kwargs["messages"][0]["content"]
+    assert "declined" not in prompt  # nothing left to list once its own name is dropped
+
+
 def test_prompt_omits_exclusion_text_when_nothing_else_planned(monkeypatch):
     mock_client = _mock_claude(monkeypatch)
     activity = _activity()
@@ -152,63 +247,118 @@ def test_find_alternative_activity_returns_the_alternates_coordinates(monkeypatc
     assert alternate["lng"] == -0.1270
 
 
-def test_apply_swap_moves_the_map_pin_to_the_alternates_coordinates():
-    # Regression test: apply_swap used to only touch alternate_name/
-    # alternate_location, leaving lat/lng pointing at the original
-    # (pre-swap) activity — so the map pin silently showed the wrong
-    # location under the new activity's label.
-    activity = _activity()  # Hyde Park's real coordinates
-    alternate = {
-        "name": "British Museum", "location": "Great Russell St",
-        "lat": 51.5194, "lng": -0.1270, "type": "indoor",
-    }
+_INDOOR_ALTERNATE = {
+    "name": "British Museum", "location": "Great Russell St",
+    "lat": 51.5194, "lng": -0.1270, "type": "indoor",
+}
 
-    asyncio.run(swap_service.apply_swap(AsyncMock(), activity, alternate, "Heavy rain expected"))
+
+def _suggested(**overrides):
+    activity = _activity(type="outdoor")
+    asyncio.run(swap_service.suggest_swap(
+        AsyncMock(), activity, overrides.get("alternate", _INDOOR_ALTERNATE), "Heavy rain expected",
+        {"scores": {"rain": 90}},
+    ))
+    return activity
+
+
+def test_suggest_swap_records_a_pending_suggestion_without_touching_the_plan():
+    activity = _activity(type="outdoor")  # Hyde Park's real coordinates
+
+    asyncio.run(swap_service.suggest_swap(
+        AsyncMock(), activity, _INDOOR_ALTERNATE, "Heavy rain expected", {"scores": {"rain": 90}},
+    ))
+
+    assert activity.swap_status == "pending"
+    assert activity.alternate_name == "British Museum"
+    assert activity.alternate_location == "Great Russell St"
+    assert (activity.alternate_lat, activity.alternate_lng) == (51.5194, -0.1270)
+    assert activity.alternate_type == "indoor"
+    assert activity.swap_reason == "Heavy rain expected"
+    assert activity.swap_score_trace == {"scores": {"rain": 90}}
+    # The itinerary itself is unchanged until the user accepts.
+    assert not activity.is_swapped  # unsaved row: None, not False
+    assert activity.type == "outdoor"
+    assert (activity.lat, activity.lng) == (51.5073, -0.1657)
+    assert activity.swapped_at is None
+
+
+def test_accept_swap_moves_the_map_pin_to_the_alternates_coordinates():
+    # Regression test (carried over from apply_swap): lat/lng used to stay
+    # on the original, so the map pin silently showed the wrong location
+    # under the new activity's label.
+    activity = _suggested()
+
+    asyncio.run(swap_service.accept_swap(AsyncMock(), activity))
 
     assert (activity.lat, activity.lng) == (51.5194, -0.1270)
+    assert (activity.original_lat, activity.original_lng) == (51.5073, -0.1657)
 
 
-def test_apply_swap_updates_the_activity_type_to_match_the_alternative():
-    # Regression test: apply_swap never touched `type` at all, so an
-    # originally-outdoor activity stayed labeled "outdoor" in the database
-    # forever even after being swapped to an indoor venue (or vice versa) —
-    # the frontend then had to (wrongly) assume every swap goes indoor.
-    activity = _activity(type="outdoor")
-    alternate = {
-        "name": "British Museum", "location": "Great Russell St",
-        "lat": 51.5194, "lng": -0.1270, "type": "indoor",
-    }
+def test_accept_swap_updates_the_activity_type_to_match_the_alternative():
+    # Regression test (carried over): `type` must follow the alternate's real
+    # indoor/outdoor value rather than staying "outdoor" forever.
+    activity = _suggested()
 
-    asyncio.run(swap_service.apply_swap(AsyncMock(), activity, alternate, "Heavy rain expected"))
+    asyncio.run(swap_service.accept_swap(AsyncMock(), activity))
 
     assert activity.type == "indoor"
 
 
-def test_apply_swap_keeps_type_outdoor_when_the_alternative_is_also_outdoor():
+def test_accept_swap_keeps_type_outdoor_when_the_alternative_is_also_outdoor():
     # A wind/fog/heat/etc. swap can legitimately pick a different outdoor
     # activity instead of forcing indoor — type must reflect that too.
-    activity = _activity(type="outdoor")
-    alternate = {
+    activity = _suggested(alternate={
         "name": "Regent's Park Walk", "location": "Regent's Park",
         "lat": 51.5313, "lng": -0.1570, "type": "outdoor",
-    }
+    })
 
-    asyncio.run(swap_service.apply_swap(AsyncMock(), activity, alternate, "Strong winds expected"))
+    asyncio.run(swap_service.accept_swap(AsyncMock(), activity))
 
     assert activity.type == "outdoor"
 
 
-def test_apply_swap_sets_swapped_at_and_clears_is_reverted():
-    activity = _activity(is_reverted=True)
-    alternate = {
-        "name": "British Museum", "location": "Great Russell St",
-        "lat": 51.5194, "lng": -0.1270, "type": "indoor",
-    }
+def test_accept_swap_marks_it_applied_and_records_the_outcome():
+    activity = _suggested()
+    activity.is_reverted = True
 
-    asyncio.run(swap_service.apply_swap(AsyncMock(), activity, alternate, "Heavy rain expected"))
+    asyncio.run(swap_service.accept_swap(AsyncMock(), activity))
 
+    assert activity.is_swapped is True
+    assert activity.swap_status == "accepted"
+    assert activity.swap_resolved_at is not None
     assert activity.swapped_at is not None
     assert activity.is_reverted is False
+
+
+def test_reject_swap_keeps_the_original_plan_and_records_the_outcome():
+    activity = _suggested()
+
+    asyncio.run(swap_service.reject_swap(AsyncMock(), activity))
+
+    assert activity.swap_status == "rejected"
+    assert activity.swap_resolved_at is not None
+    assert not activity.is_swapped  # unsaved row: None, not False
+    assert activity.type == "outdoor"
+    assert (activity.lat, activity.lng) == (51.5073, -0.1657)
+    # The declined alternate stays on the row as a record of the outcome.
+    assert activity.alternate_name == "British Museum"
+
+
+def test_clear_suggestion_resets_every_suggestion_field():
+    activity = _suggested()
+
+    swap_service.clear_suggestion(activity)
+
+    assert activity.swap_status == ""
+    assert activity.swap_resolved_at is None
+    assert activity.alternate_name == ""
+    assert activity.alternate_location == ""
+    assert activity.alternate_lat is None
+    assert activity.alternate_lng is None
+    assert activity.alternate_type == ""
+    assert activity.swap_reason == ""
+    assert activity.swap_score_trace is None
 
 
 def test_revert_activity_sets_revert_audit_fields():
@@ -228,3 +378,80 @@ def test_revert_activity_sets_revert_audit_fields():
     assert activity.revert_score == score_trace
     assert (activity.lat, activity.lng) == (51.5073, -0.1657)
     assert activity.type == "outdoor"
+
+
+def _db():
+    db = MagicMock()
+    db.commit = AsyncMock()
+    # An empty query result (no history rows), like a real session would give.
+    db.execute = AsyncMock(return_value=MagicMock(scalar_one_or_none=MagicMock(return_value=None)))
+    return db
+
+
+def test_suggest_swap_counts_attempts_and_stages_a_history_row_when_given_a_trip():
+    activity = _activity(id=7, day_date=__import__("datetime").date(2026, 8, 1))
+    trip = _trip(id=3, user_id=9, destination="London")
+    db = _db()
+
+    asyncio.run(swap_service.suggest_swap(
+        db, activity, _INDOOR_ALTERNATE, "Heavy rain expected",
+        {"scores": {"rain": 90}, "adjusted": 90.0}, trip=trip, source="auto", rule_id="rain",
+    ))
+
+    assert activity.swap_attempts == 1
+    row = db.add.call_args.args[0]
+    assert (row.user_id, row.trip_id, row.activity_id) == (9, 3, 7)
+    assert (row.attempt_number, row.source, row.outcome) == (1, "auto", "pending")
+    assert (row.alternate_name, row.alternate_location, row.alternate_type) == (
+        "British Museum", "Great Russell St", "indoor",
+    )
+    assert (row.original_name, row.rule_id, row.score) == ("Hyde Park Walk", "rain", 90.0)
+    assert row.model == swap_service.MODEL
+    # Place only — no coordinates in the history table.
+    assert not hasattr(row, "lat") and not hasattr(row, "alternate_lat")
+
+
+def test_suggest_swap_increments_attempts_for_a_user_requested_another():
+    activity = _suggested()  # attempt 1
+    trip = _trip()
+    db = _db()
+
+    asyncio.run(swap_service.suggest_swap(
+        db, activity, {**_INDOOR_ALTERNATE, "name": "Science Museum"}, "Heavy rain expected",
+        trip=trip, source="user",
+    ))
+
+    assert activity.swap_attempts == 2
+    assert db.add.call_args.args[0].attempt_number == 2
+    assert db.add.call_args.args[0].source == "user"
+
+
+def test_suggest_swap_without_a_trip_writes_no_history():
+    db = _db()
+    asyncio.run(swap_service.suggest_swap(db, _activity(), _INDOOR_ALTERNATE, "Heavy rain expected"))
+    db.add.assert_not_called()
+
+
+def test_clear_suggestion_also_resets_the_attempt_counter():
+    activity = _suggested()
+    assert activity.swap_attempts == 1
+
+    swap_service.clear_suggestion(activity)
+
+    assert activity.swap_attempts == 0
+
+
+def test_max_swap_attempts_is_three():
+    assert swap_service.MAX_SWAP_ATTEMPTS == 3
+
+
+def test_reopen_swap_puts_a_rejected_suggestion_back_to_pending():
+    activity = _suggested()
+    asyncio.run(swap_service.reject_swap(_db(), activity))
+    assert activity.swap_status == "rejected"
+
+    asyncio.run(swap_service.reopen_swap(_db(), activity))
+
+    assert activity.swap_status == "pending"
+    assert activity.swap_resolved_at is None
+    assert activity.alternate_name == "British Museum"

@@ -4,7 +4,7 @@ This is the step-by-step for showing the "itinerary reacts to weather" feature l
 
 ## What you're demonstrating
 
-The backend periodically re-checks the forecast for every upcoming trip. When a day is forecast to trigger any of the 7 weather conditions below, any **outdoor** activity still scheduled that day — and, for the 6 non-rain conditions, only if it's specifically tagged as vulnerable to that condition — gets automatically swapped for a real alternative nearby (via Claude), and the trip owner gets an email. In production this runs on a schedule (every 3 hours); for a demo, you trigger it on demand instead of waiting.
+The backend periodically re-checks the forecast for every upcoming trip. When a day is forecast to trigger any of the 7 weather conditions below, any **outdoor** activity still scheduled that day — and, for the 6 non-rain conditions, only if it's specifically tagged as vulnerable to that condition — gets a **suggested** swap for a real alternative nearby (via Claude), and the trip owner gets an email. Nothing changes in the itinerary until the traveler **accepts** the suggestion in the app (or **rejects** it to keep the original plan). In production this runs on a schedule (every 3 hours); for a demo, you trigger it on demand instead of waiting.
 
 The swap is an **in-place substitution, not a day-swap**: the same activity row keeps its `day_date` and `time_slot`, only its name/location/coordinates change. A rained-out picnic on Day 3 becomes a museum visit still on Day 3, same time slot — nothing ever moves to a different day.
 
@@ -105,7 +105,7 @@ A few example activity/tag pairings if you want something more scenario-fitting 
 - Extreme heat/cold/UV (`strenuous_outdoor`): a long hike or all-day walking tour.
 - Beach safety (`beach`): a beach day or coastal walk.
 
-Refresh the itinerary page and check that day's tab — you should see the activity listed normally, not yet swapped.
+Refresh the itinerary page and check that day's tab — you should see the activity listed normally, with no suggestion yet.
 
 ## Step 4 — Trigger the check, live
 
@@ -114,14 +114,17 @@ cd backend && source venv/bin/activate
 python scripts/trigger_weather_check.py
 ```
 
-This prints exactly what got swapped (before → after, with the specific reason) and whether the digest email sent. It's the same code path as the real scheduled job — nothing is faked.
+This prints exactly what got suggested (before → after, with the specific reason) and whether the digest email sent. It's the same code path as the real scheduled job — nothing is faked.
 
 If you only want to show the swap without sending an email (e.g. rehearsing repeatedly), use `python scripts/run_auto_swap_once.py` instead — same swap logic, no email side effect.
 
 ## Step 5 — Show the result
 
-- **In the app:** refresh the itinerary page, click that day's tab — the activity now shows struck-through with the original name, the new alternative, and an amber note with the specific reason (e.g. "Swapped — Reduced visibility expected (0.8km) — the view would be ruined").
-- **In the inbox:** the trip owner's email shows the day, the original activity, the new one, and the reason — same before/after layout regardless of which condition triggered it.
+- **In the app:** refresh the itinerary page, click that day's tab — the activity now shows an amber **Suggested change** box with the alternative and the specific reason (e.g. "Reduced visibility expected (0.8km) — the view would be ruined"), plus **Accept** and **Reject** buttons. The activity itself is still the original plan at this point.
+  - **Accept** → the card flips to the before/after view (original struck through, new alternative, the normal "Swapped" badge), and the map pin and indoor/outdoor badge move to the new venue.
+  - **Reject** → the original plan stays, with a small "Suggested swap declined" note and a **Suggest again** button. The scheduled check never re-suggests a rejected activity on its own; **Suggest again** brings the same suggestion back (no new Claude call).
+  - **Suggest another** → Claude picks a *different* venue (never one already offered for that activity or already planned on the trip). Each card shows "Suggestion N of 3"; after the third the button disappears and the user can only accept or reject.
+- **In the inbox:** the trip owner's email says a change is *suggested* and shows the day, the original activity, the new one, and the reason — same layout regardless of which condition triggered it. It links to the trip, where they accept or reject.
 
 ---
 
@@ -153,8 +156,37 @@ asyncio.run(cleanup())
 
 ## If nothing swaps
 
-- `trigger_weather_check.py` prints `No swaps triggered` if there's no un-swapped outdoor activity on a day the forecast currently flags for any active condition. Re-check Step 1 — forecasts shift day to day, so a date that matched earlier may have cleared.
+- `trigger_weather_check.py` prints `No swap suggestions or tips triggered` if there's no outdoor activity that hasn't already been suggested a swap (an activity with a pending, accepted, or rejected suggestion is skipped) on a day the forecast currently flags for any active condition. Re-check Step 1 — forecasts shift day to day, so a date that matched earlier may have cleared.
 - Make sure the seeded activity's `type` is exactly `'outdoor'` and `day_date` matches a date within the trip's own date range.
 - For a **targeted** condition (everything except rain), double-check `weather_sensitivity` on the seeded activity actually contains the matching tag — an untagged outdoor activity is correctly left alone even on a day that triggers the condition.
 - For rain specifically: if the seeded activity's `time_slot` doesn't overlap the hourly-rainy window, it won't swap even on a heavy-rain day — either pick a time slot inside the rainy hours, or skip that refinement by not worrying about it (it only kicks in when hourly data is available).
 - The forecast horizon is ~14 days out — a trip dated further in the future won't have a live forecast yet, so nothing will trigger no matter what.
+
+## Where the user's answer is stored
+
+The *current* state is on the `activities` row — no extra table needed for that. `swap_status` is `''` (never suggested), `'pending'`, `'accepted'` or `'rejected'`, with `swap_resolved_at` set when the user answers and `swap_attempts` counting Claude's suggestions in the current cycle (max 3, `swap_service.MAX_SWAP_ATTEMPTS`). A pending suggestion also keeps the alternative's pin and type in `alternate_lat` / `alternate_lng` / `alternate_type`, which only replace `lat` / `lng` / `type` on accept.
+
+Endpoints (all under `/api/trips/{trip_id}/itinerary/activities/{activity_id}/swap/`): `accept`, `reject`, `another` (new Claude suggestion), `reopen` ("Suggest again").
+
+## Analysing what people choose: `swap_suggestions`
+
+Every Claude attempt is also written to `swap_suggestions` — one row per attempt, append-only, so nothing is overwritten. It stores the *place* (name, address, indoor/outdoor), not coordinates, plus what was planned, the weather reason/rule/score, the attempt number (1 = the weather check's own, 2–3 = "Suggest another"), the source (`auto` / `user`), and the outcome with timestamps:
+
+| `outcome` | Meaning |
+|---|---|
+| `pending` | still waiting for the user |
+| `accepted` / `rejected` | the user's answer |
+| `replaced` | the user asked for another suggestion |
+| `withdrawn` | the weather cleared before the user answered |
+| `discarded` | the activity was edited/deleted, the itinerary regenerated, or the trip deleted |
+
+`reopened_count` records how often a rejected suggestion was brought back with "Suggest again". `trip_id` / `activity_id` are set to NULL (not deleted) when the trip or activity goes away, and the planned-activity details are copied onto each row, so the history outlives the itinerary. Rows are deleted with the user's account (`ON DELETE CASCADE`). Example — acceptance rate by weather rule:
+
+```sql
+SELECT rule_id,
+       count(*) FILTER (WHERE outcome = 'accepted')::float
+         / NULLIF(count(*) FILTER (WHERE outcome IN ('accepted','rejected','replaced')), 0) AS acceptance_rate,
+       count(*) AS attempts
+FROM swap_suggestions
+GROUP BY rule_id ORDER BY attempts DESC;
+```

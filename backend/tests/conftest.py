@@ -10,6 +10,7 @@ from core.database import get_db
 from core.config import settings
 from models.user import User
 from models.trip import Trip
+from models.swap_suggestion import SwapSuggestion
 
 
 # NullPool + statement_cache_size=0 is required for Supabase (pgbouncer in
@@ -57,6 +58,21 @@ def other_auth_client():
     """A second, independently-registered user — for asserting that one
     user's trips/activities are invisible/unmodifiable to another user."""
     return _new_auth_client()
+
+
+def history_rows(activity_id=None, row_id=None):
+    """swap_suggestions rows for an activity (oldest first), or one row by id —
+    by id still works after the activity/trip is deleted (activity_id is then
+    NULL, which is the point of SET NULL)."""
+    async def _inner():
+        async with _TestSessionLocal() as db:
+            query = select(SwapSuggestion).order_by(SwapSuggestion.attempt_number, SwapSuggestion.id)
+            if row_id is not None:
+                query = query.where(SwapSuggestion.id == row_id)
+            else:
+                query = query.where(SwapSuggestion.activity_id == activity_id)
+            return (await db.execute(query)).scalars().all()
+    return asyncio.run(_inner())
 
 
 def pytest_sessionfinish(session, exitstatus):

@@ -11,7 +11,7 @@ from core.config import settings
 from models.activity import Activity
 from models.trip import Trip
 from schemas.itinerary import CreateActivityRequest, UpdateActivityRequest
-from services import geocoding_service
+from services import geocoding_service, swap_history, swap_service
 from services.weather_rules import ACTIVE_RULES, RainRule
 from services.weather_service import (
     FORECAST_HORIZON_DAYS,
@@ -308,6 +308,17 @@ async def get_itinerary(trip_id: int, db: AsyncSession, user_id: int) -> dict:
             "alternate_name": a.alternate_name,
             "alternate_location": a.alternate_location,
             "swap_reason": a.swap_reason,
+            "swap_status": a.swap_status,
+            "swap_attempts": a.swap_attempts or 0,
+            "swap_attempts_max": swap_service.MAX_SWAP_ATTEMPTS,
+            # Server-decided so the UI never hardcodes the cap: only a live,
+            # pending suggestion with attempts left can ask for another.
+            "can_suggest_another": (
+                a.swap_status == "pending"
+                and not a.is_fixed
+                and a.day_date >= date.today()
+                and (a.swap_attempts or 0) < swap_service.MAX_SWAP_ATTEMPTS
+            ),
             "weather_sensitivity": a.weather_sensitivity,
             "is_fixed": a.is_fixed,
         })
@@ -532,6 +543,7 @@ async def generate_itinerary(trip_id: int, db: AsyncSession, user_id: int) -> di
     # Fixed activities (already fetched above, and told to Claude in the
     # prompt) are never deleted or re-inserted — they survive a regenerate
     # untouched, which is the entire point of marking something fixed.
+    await swap_history.discard_open_for_trip(db, trip_id, only_unfixed=True)
     await db.execute(
         delete(Activity).where(Activity.trip_id == trip_id, Activity.is_fixed.is_(False))
     )
@@ -596,11 +608,32 @@ async def update_activity(
         ("name" in data and data["name"] != current_name)
         or ("location" in data and data["location"] != current_location)
     )
-    if identity_changed and activity.is_swapped:
+    # Resubmitted unchanged on a swapped activity, name/location hold the
+    # *alternate* — writing them back would overwrite the original plan with
+    # the replacement (and break revert). Not a rename, so don't touch them.
+    if activity.is_swapped and not identity_changed:
+        data.pop("name", None)
+        data.pop("location", None)
+    # Also drops a pending/rejected/accepted swap outcome: the user replaced
+    # the plan themselves, so a stale suggestion (or a "declined" record that
+    # would block a fresh one) no longer describes this activity.
+    if identity_changed and (activity.is_swapped or activity.swap_status != ""):
         activity.is_swapped = False
-        activity.alternate_name = ""
-        activity.alternate_location = ""
-        activity.swap_reason = ""
+        activity.swapped_at = None
+        activity.original_lat = None
+        activity.original_lng = None
+        await swap_service.withdraw_suggestion(db, activity, "discarded")
+    # Marking it fixed (already booked) means a weather swap no longer applies.
+    elif data.get("is_fixed") is True and activity.swap_status == "pending":
+        await swap_service.withdraw_suggestion(db, activity, "discarded")
+    # Moved to another day: a pending suggestion was for the old day's weather,
+    # and a "declined" would otherwise block any suggestion for the new day's.
+    # (An accepted swap is the user's choice and moves with the activity.)
+    elif (
+        "day_date" in data and data["day_date"] != activity.day_date
+        and activity.swap_status in ("pending", "rejected")
+    ):
+        await swap_service.withdraw_suggestion(db, activity, "discarded")
 
     for field, value in data.items():
         setattr(activity, field, value)
@@ -688,9 +721,147 @@ async def create_activity(
 async def delete_activity(trip_id: int, activity_id: int, db: AsyncSession, user_id: int) -> dict:
     await _get_owned_trip(db, trip_id, user_id)
     activity = await _get_owned_activity(db, trip_id, activity_id)
+    await swap_history.resolve_open(db, activity.id, "discarded")
     await db.delete(activity)
     await db.commit()
     return await get_itinerary(trip_id, db, user_id)
+
+
+async def _resolve_swap(
+    trip_id: int, activity_id: int, action: str, db: AsyncSession, user_id: int
+) -> dict:
+    """Shared body of accept/reject. Repeating the action that already
+    happened is a no-op (a double-click or a retry must not error); anything
+    else that isn't a live pending suggestion is a 409."""
+    await _get_owned_trip(db, trip_id, user_id)
+    activity = await _get_owned_activity(db, trip_id, activity_id, lock=True)
+
+    outcome = "accepted" if action == "accept" else "rejected"
+    if activity.swap_status == outcome:
+        return await get_itinerary(trip_id, db, user_id)
+    if activity.swap_status != "pending":
+        detail = (
+            f"This suggestion was already {activity.swap_status}."
+            if activity.swap_status
+            else "There is no suggested change for this activity."
+        )
+        raise HTTPException(status_code=409, detail=detail)
+    _require_actionable(activity)
+
+    if action == "accept":
+        await swap_service.accept_swap(db, activity)
+    else:
+        await swap_service.reject_swap(db, activity)
+    return await get_itinerary(trip_id, db, user_id)
+
+
+def _require_actionable(activity: Activity) -> None:
+    """A fixed activity can't be swapped, and a day that has passed is moot."""
+    if activity.is_fixed:
+        raise HTTPException(status_code=409, detail="This activity is fixed, so it can't be swapped.")
+    if activity.day_date < date.today():
+        raise HTTPException(status_code=409, detail="This activity's day has already passed.")
+
+
+async def reopen_swap_for_user(trip_id: int, activity_id: int, db: AsyncSession, user_id: int) -> dict:
+    """"Suggest again" on a rejected suggestion: back to pending with the same
+    alternative (no Claude call). Already pending is a no-op."""
+    await _get_owned_trip(db, trip_id, user_id)
+    activity = await _get_owned_activity(db, trip_id, activity_id, lock=True)
+
+    if activity.swap_status == "pending":
+        return await get_itinerary(trip_id, db, user_id)
+    if activity.swap_status != "rejected":
+        detail = (
+            f"This suggestion was {activity.swap_status}, not declined."
+            if activity.swap_status
+            else "There is no declined suggestion for this activity."
+        )
+        raise HTTPException(status_code=409, detail=detail)
+    _require_actionable(activity)
+
+    await swap_service.reopen_swap(db, activity)
+    return await get_itinerary(trip_id, db, user_id)
+
+
+async def suggest_another_for_user(trip_id: int, activity_id: int, db: AsyncSession, user_id: int) -> dict:
+    """"Suggest another": the user doesn't like the pending alternative, so ask
+    Claude for a different one (never a venue already offered for this
+    activity or already planned on the trip). Capped at MAX_SWAP_ATTEMPTS
+    suggestions per activity. On any failure the existing suggestion stays and
+    no attempt is counted."""
+    trip = await _get_owned_trip(db, trip_id, user_id)
+    activity = await _get_owned_activity(db, trip_id, activity_id)
+
+    if activity.swap_status != "pending":
+        detail = (
+            f"This suggestion was already {activity.swap_status}."
+            if activity.swap_status
+            else "There is no suggested change for this activity."
+        )
+        raise HTTPException(status_code=409, detail=detail)
+    _require_actionable(activity)
+    attempts_before = activity.swap_attempts or 0
+    if attempts_before >= swap_service.MAX_SWAP_ATTEMPTS:
+        raise HTTPException(
+            status_code=409,
+            detail="You've seen the maximum number of suggestions for this activity.",
+        )
+
+    declined = await swap_history.offered_names(db, activity.id)
+    exclude = set(declined)
+    for other in (await db.execute(select(Activity).where(Activity.trip_id == trip_id))).scalars():
+        exclude.add(other.alternate_name if other.is_swapped else other.name)
+        # Another activity's still-pending suggestion isn't planned yet, but
+        # offering the same venue twice would collide once both are accepted
+        # (the weather check's planned_names does the same).
+        if other.swap_status == "pending":
+            exclude.add(other.alternate_name)
+    exclude.discard("")
+
+    try:
+        alternate = await swap_service.find_alternative_activity(
+            activity, trip, activity.swap_reason,
+            exclude_names=sorted(exclude), declined_names=declined,
+        )
+    except Exception:
+        raise HTTPException(
+            status_code=502,
+            detail="Couldn't find another suggestion right now — please try again.",
+        )
+    # Claude is told not to repeat a venue, but a model can still ignore that —
+    # showing the user the same place again as "another" would be worse than
+    # failing, and a failure costs no attempt.
+    if alternate["name"].strip().lower() in {n.strip().lower() for n in exclude}:
+        raise HTTPException(
+            status_code=502,
+            detail="Couldn't find another suggestion right now — please try again.",
+        )
+
+    # Claude took a while: re-read the row under a lock and make sure the user
+    # (another tab, a regenerate) or the weather check didn't change it.
+    activity = await _get_owned_activity(db, trip_id, activity_id, lock=True)
+    if activity.swap_status != "pending" or (activity.swap_attempts or 0) != attempts_before:
+        raise HTTPException(
+            status_code=409,
+            detail="This suggestion changed while we were looking — refresh and try again.",
+        )
+
+    previous = await swap_history.latest_row(db, activity.id)
+    await swap_history.resolve_open(db, activity.id, "replaced")
+    await swap_service.suggest_swap(
+        db, activity, alternate, activity.swap_reason, activity.swap_score_trace,
+        trip=trip, source="user", rule_id=previous.rule_id if previous else "",
+    )
+    return await get_itinerary(trip_id, db, user_id)
+
+
+async def accept_swap_for_user(trip_id: int, activity_id: int, db: AsyncSession, user_id: int) -> dict:
+    return await _resolve_swap(trip_id, activity_id, "accept", db, user_id)
+
+
+async def reject_swap_for_user(trip_id: int, activity_id: int, db: AsyncSession, user_id: int) -> dict:
+    return await _resolve_swap(trip_id, activity_id, "reject", db, user_id)
 
 
 async def _get_owned_trip(db: AsyncSession, trip_id: int, user_id: int) -> Trip:
@@ -701,10 +872,18 @@ async def _get_owned_trip(db: AsyncSession, trip_id: int, user_id: int) -> Trip:
     return trip
 
 
-async def _get_owned_activity(db: AsyncSession, trip_id: int, activity_id: int) -> Activity:
-    result = await db.execute(
-        select(Activity).where(Activity.id == activity_id, Activity.trip_id == trip_id)
-    )
+async def _get_owned_activity(
+    db: AsyncSession, trip_id: int, activity_id: int, lock: bool = False
+) -> Activity:
+    query = select(Activity).where(Activity.id == activity_id, Activity.trip_id == trip_id)
+    if lock:
+        # SELECT ... FOR UPDATE — keeps a user's accept/reject click and the
+        # scheduled weather check from interleaving on the same row.
+        # populate_existing: re-read the row even if this session already
+        # loaded it (suggest_another_for_user reads it, then calls Claude,
+        # then re-locks it to check nothing changed in between).
+        query = query.with_for_update().execution_options(populate_existing=True)
+    result = await db.execute(query)
     activity = result.scalar_one_or_none()
     if activity is None:
         raise HTTPException(status_code=404, detail="Activity not found")
