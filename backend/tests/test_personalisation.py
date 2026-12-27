@@ -49,3 +49,33 @@ def test_access_control(client, auth_client, other_auth_client, trip_url):
     assert auth_client.get(PROFILE_URL).json() == PROFILE
     assert client.get(PROFILE_URL).status_code == 401
     assert client.put(PROFILE_URL, json=PROFILE).status_code == 401
+
+
+def test_invalid_stored_preferences_fall_back_without_changing_rows(auth_client, trip_url, invalidate_trip_override):
+    import asyncio
+    from models.trip import Trip
+    from models.user_preference import UserPreference
+    from tests.conftest import _TestSessionLocal
+
+    user_id = auth_client.get("/api/auth/me").json()["user"]["id"]
+    trip_id = int(trip_url.split("/")[3])
+    auth_client.put(PROFILE_URL, json=PROFILE)
+    invalidate_trip_override(trip_id)
+    assert auth_client.get(trip_url).json() == {"trip_preferences": None, "effective_preferences": PROFILE}
+
+    async def corrupt_profile():
+        async with _TestSessionLocal() as db:
+            row = await db.get(UserPreference, user_id)
+            row.interests = ["retired_category"]
+            await db.commit()
+
+    asyncio.run(corrupt_profile())
+    assert auth_client.get(PROFILE_URL).json() == DEFAULT
+    assert auth_client.get(trip_url).json() == {"trip_preferences": None, "effective_preferences": DEFAULT}
+
+    async def check_storage():
+        async with _TestSessionLocal() as db:
+            assert (await db.get(Trip, trip_id)).preferences == {"interests": ["retired_category"]}
+            assert (await db.get(UserPreference, user_id)).interests == ["retired_category"]
+
+    asyncio.run(check_storage())

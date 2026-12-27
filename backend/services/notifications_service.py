@@ -95,10 +95,12 @@ async def send_swap_digest_emails(
         if user is None:
             continue
 
-        subject = (
-            "Navia: itinerary updated for weather" if (user_swaps or user_reverted)
-            else "Navia: weather tips for your trip"
-        )
+        if user_swaps:
+            subject = "Navia: a weather-friendly change is suggested for your trip"
+        elif user_reverted:
+            subject = "Navia: itinerary updated for weather"
+        else:
+            subject = "Navia: weather tips for your trip"
         html, text = email_templates.swap_digest_email(user_swaps, user_tips, user_reverted)
         result = await asyncio.to_thread(
             email_service.send_email, user.email, subject, html, text,

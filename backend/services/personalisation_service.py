@@ -1,3 +1,4 @@
+from pydantic import ValidationError
 from sqlalchemy import func
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -8,9 +9,18 @@ from schemas.personalisation import Preferences, TripPreferences
 from services.trips_service import get_owned_trip
 
 
+def _stored_preferences(value: dict | UserPreference | None) -> Preferences | None:
+    if not isinstance(value, (dict, UserPreference)):
+        return None
+    try:
+        return Preferences.model_validate(value)
+    except ValidationError:
+        return None
+
+
 async def get_profile(db: AsyncSession, user_id: int) -> Preferences:
     row = await db.get(UserPreference, user_id)
-    return Preferences.model_validate(row) if row is not None else Preferences()
+    return _stored_preferences(row) or Preferences()
 
 
 async def _write_profile(db: AsyncSession, user_id: int, prefs: Preferences) -> None:
@@ -34,9 +44,9 @@ async def get_trip_preferences(db: AsyncSession, trip_id: int, user_id: int) -> 
 
 async def resolve_trip_preferences(db: AsyncSession, trip: Trip) -> TripPreferences:
     """Resolve preferences for an already loaded, authorized trip."""
-    if trip.preferences is None:
+    override = _stored_preferences(trip.preferences)
+    if override is None:
         return TripPreferences(trip_preferences=None, effective_preferences=await get_profile(db, trip.user_id))
-    override = Preferences.model_validate(trip.preferences)
     return TripPreferences(trip_preferences=override, effective_preferences=override)
 
 

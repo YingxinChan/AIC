@@ -642,3 +642,14 @@ def test_combined_swap_tip_and_reverted_digest_sends_one_email(
     assert "British Museum" in body
     assert "Beach Day" in body
     assert "Hyde Park Walk" in body
+
+def test_swap_digest_subject_says_a_change_is_suggested(auth_client, monkeypatch):
+    trip_id, trip_start_date = _create_trip(auth_client, monkeypatch)
+    mock_send = MagicMock(return_value={"status": "sent"})
+    monkeypatch.setattr("services.notifications_service.email_service.send_email", mock_send)
+
+    _run_digest([_swap(trip_id, 1, trip_start_date.isoformat())])
+
+    subject = mock_send.call_args.args[1]
+    assert "suggested" in subject.lower()
+    assert "updated" not in subject.lower()

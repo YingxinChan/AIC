@@ -246,7 +246,7 @@ Several services return placeholder responses right now. This is intentional —
 | Trip CRUD | `services/trips_service.py` | **Done** |
 | Flight selection → trip timing | `services/trips_service.py` (`select_flight`) | **Done** |
 | Itinerary generation (Claude Haiku) | `services/itinerary_service.py` | **Done** |
-| Activity swap (weather-triggered) | `services/itinerary_service.py` (`swap_activity`) | Stub |
+| Activity swap (weather-triggered suggestion, accept/reject) | `services/auto_swap_service.py`, `services/swap_service.py`, `services/itinerary_service.py` (`accept_swap_for_user` / `reject_swap_for_user`) | **Done** |
 | Weather forecast | `services/weather_service.py` | Stub |
 | Flight search | `services/flights_service.py` | **Done** (mock data — real API integration is future work) |
 | Email notifications | `services/notifications_service.py` | Stub |

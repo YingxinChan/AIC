@@ -203,24 +203,24 @@ def _swap_row_html(s: dict) -> str:
     alternate_location = escape(s["alternate_location"], quote=False)
     reason = escape(s["reason"], quote=False)
     icon = _rule_icon(s.get("rule_id"))
-    # REBOOKED pill matches the frontend's shadow-stamp treatment exactly
-    # (amber, dark-navy text) — amber is reserved there for the same one
-    # moment (an actual weather swap), so reusing it here for the identical
-    # event is the rule, not an exception to it.
+    # The pill keeps the frontend's shadow-stamp treatment (amber, dark-navy
+    # text) — amber is reserved there for the weather-swap moment. The
+    # original isn't struck through: it stays the plan until the user accepts
+    # the suggestion in the app.
     return f'''<tr>
       <td class="nv-border" style="padding:16px 0; border-bottom:1px solid {NAVY_100};">
         <p class="nv-ink-muted" style="margin:0 0 8px; font-size:12px; font-weight:600; color:{INK_MUTED}; text-transform:uppercase; letter-spacing:0.03em; font-family:{MONO_STACK};">{trip_name} &middot; {day}</p>
         <table role="presentation" cellpadding="0" cellspacing="0" width="100%">
           <tr>
             <td style="vertical-align:top; width:45%;">
-              <p class="nv-strike" style="margin:0; font-size:13px; color:{INK_MUTED}; text-decoration:line-through; font-family:{FONT_STACK};">{original_name}</p>
-              <p class="nv-strike" style="margin:2px 0 0; font-size:12px; color:{INK_MUTED}; text-decoration:line-through; font-family:{FONT_STACK};">{original_location}</p>
+              <p class="nv-ink-muted" style="margin:0; font-size:13px; color:{INK_MUTED}; font-family:{FONT_STACK};">{original_name}</p>
+              <p class="nv-ink-muted" style="margin:2px 0 0; font-size:12px; color:{INK_MUTED}; font-family:{FONT_STACK};">{original_location}</p>
             </td>
             <td class="nv-ink-muted" style="vertical-align:middle; width:10%; text-align:center; color:{INK_MUTED}; font-size:14px; font-family:{FONT_STACK};">&rarr;</td>
             <td style="vertical-align:top; width:45%;">
               <p class="nv-ink" style="margin:0; font-size:14px; font-weight:600; color:{INK}; font-family:{FONT_STACK};">{alternate_name}</p>
               <p class="nv-ink-muted" style="margin:2px 0 0; font-size:12px; color:{INK_MUTED}; font-family:{FONT_STACK};">{alternate_location}</p>
-              <span class="nv-rebooked" style="display:inline-block; margin-top:4px; padding:2px 8px; border-radius:999px; background-color:{ACCENT_500}; color:{NAVY_900}; font-size:10px; font-weight:700; letter-spacing:0.04em; font-family:{FONT_STACK};">REBOOKED</span>
+              <span class="nv-rebooked" style="display:inline-block; margin-top:4px; padding:2px 8px; border-radius:999px; background-color:{ACCENT_500}; color:{NAVY_900}; font-size:10px; font-weight:700; letter-spacing:0.04em; font-family:{FONT_STACK};">SUGGESTED</span>
             </td>
           </tr>
         </table>
@@ -346,12 +346,12 @@ def swap_digest_email(
         rows = "".join(_swap_row_html(s) for s in swaps)
         sections_html.append(f"""
           <p class="nv-ink" style="margin:0 0 16px; font-size:14px; color:{INK}; line-height:1.6; font-family:{FONT_STACK};">
-            The forecast means we've swapped these plans for better-suited alternatives:
+            The forecast means we'd suggest swapping these plans for better-suited alternatives. Open your trip to accept or reject each change — nothing changes until you do:
           </p>
           <table role="presentation" width="100%" cellpadding="0" cellspacing="0">{rows}</table>
         """)
         sections_text.append(
-            "Your itinerary was automatically updated due to weather:\n\n"
+            "We suggest these changes because of the weather — open your trip to accept or reject each one (nothing changes until you do):\n\n"
             + "\n".join(_swap_row_text(s) for s in swaps)
         )
 
@@ -380,12 +380,14 @@ def swap_digest_email(
             + "\n".join(_reverted_row_text(r) for r in reverted)
         )
 
-    if swaps or reverted:
+    if swaps:
+        heading = "A weather-friendly change is suggested for your trip"
+    elif reverted:
         heading = "Your itinerary was updated for weather"
     else:
         heading = "Weather tips for your upcoming trip"
 
     body_html = "".join(sections_html) + _cta_html("View your trips")
     text = "\n\n".join(sections_text) + f"\n\n{_cta_text('View your trips')}"
-    tag = "ITINERARY UPDATE" if (swaps or reverted) else "WEATHER TIP"
+    tag = "SUGGESTED CHANGE" if swaps else ("ITINERARY UPDATE" if reverted else "WEATHER TIP")
     return _wrap(heading, body_html, tag=tag), text
