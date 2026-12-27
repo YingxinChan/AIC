@@ -230,7 +230,6 @@ async def reject_swap(db: AsyncSession, activity: Activity) -> None:
     row as a record of what was declined; auto_swap_service never
     re-suggests a rejected activity."""
     await swap_history.resolve_open(db, activity.id, "rejected")
-    activity.alternate_categories = None
     activity.swap_status = "rejected"
     activity.swap_resolved_at = datetime.utcnow()
     await db.commit()

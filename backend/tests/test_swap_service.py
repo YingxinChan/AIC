@@ -337,7 +337,7 @@ def test_reject_swap_keeps_the_original_plan_and_records_the_outcome():
 
     asyncio.run(swap_service.reject_swap(AsyncMock(), activity))
 
-    assert activity.alternate_categories is None
+    assert activity.alternate_categories == ["architecture"]
     assert activity.swap_status == "rejected"
     assert activity.swap_resolved_at is not None
     assert not activity.is_swapped  # unsaved row: None, not False
@@ -345,6 +345,35 @@ def test_reject_swap_keeps_the_original_plan_and_records_the_outcome():
     assert (activity.lat, activity.lng) == (51.5073, -0.1657)
     # The declined alternate stays on the row as a record of the outcome.
     assert activity.alternate_name == "British Museum"
+
+
+def test_rejected_suggestion_keeps_venue_and_categories_through_reopen_and_accept():
+    activity = _activity(is_swapped=False, original_categories=["nature_parks"])
+    db = _db()
+    alternate = {**_INDOOR_ALTERNATE, "categories": ["art_museums", "architecture"]}
+    asyncio.run(swap_service.suggest_swap(db, activity, alternate, "Heavy rain"))
+
+    def check_plan(status):
+        assert activity.swap_status == status
+        assert (activity.name, activity.location) == ("Hyde Park Walk", "Hyde Park")
+        assert activity.original_categories == ["nature_parks"]
+        assert (activity.alternate_name, activity.alternate_location) == ("British Museum", "Great Russell St")
+        assert activity.alternate_categories == ["art_museums", "architecture"]
+        assert activity.swap_attempts == 1
+        if status == "accepted":
+            assert activity.is_swapped
+            assert (activity.type, activity.lat, activity.lng) == ("indoor", 51.5194, -0.1270)
+        else:
+            assert not activity.is_swapped
+            assert (activity.type, activity.lat, activity.lng) == ("outdoor", 51.5073, -0.1657)
+
+    check_plan("pending")
+    asyncio.run(swap_service.reject_swap(db, activity))
+    check_plan("rejected")
+    asyncio.run(swap_service.reopen_swap(db, activity))
+    check_plan("pending")
+    asyncio.run(swap_service.accept_swap(db, activity))
+    check_plan("accepted")
 
 
 def test_new_suggestion_with_invalid_categories_drops_previous_classification():
