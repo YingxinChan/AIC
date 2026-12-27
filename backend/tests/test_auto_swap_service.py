@@ -119,12 +119,17 @@ def _mock_find_alternative(monkeypatch, alternate=None):
 # since other trips may legitimately exist in the shared DB at the same time.
 
 
-def test_auto_swap_swaps_outdoor_activity_on_rainy_day(auth_client, monkeypatch):
+def test_auto_swap_swaps_outdoor_activity_on_rainy_day(auth_client, monkeypatch, invalidate_trip_override):
     trip_id = _create_trip(auth_client, monkeypatch)
     activity_id = _add_activity(trip_id, "outdoor")
     _mock_weather(monkeypatch)
     _mock_hourly_weather(monkeypatch)
-    _mock_find_alternative(monkeypatch)
+    auth_client.put("/api/preferences", json={"interests": ["art_museums"]})
+    invalidate_trip_override(trip_id)
+    finder = _mock_find_alternative(monkeypatch, {
+        "name": "British Museum", "location": "Great Russell St",
+        "lat": 51.5194, "lng": -0.1270, "type": "indoor", "categories": ["art_museums"],
+    })
 
     swapped = _run_auto_swap()["swapped"]
     our_swaps = [s for s in swapped if s["trip_id"] == trip_id]
@@ -136,6 +141,10 @@ def test_auto_swap_swaps_outdoor_activity_on_rainy_day(auth_client, monkeypatch)
     # A suggestion only — the itinerary itself must not change until the user
     # accepts (see itinerary_service.accept_swap_for_user).
     activity = _get_activity(activity_id)
+    request = next(call for call in finder.await_args_list if call.args[0].id == activity_id)
+    assert request.kwargs["preferences"].interests == ["art_museums"]
+    assert activity.alternate_categories == ["art_museums"]
+    assert activity.original_categories is None
     assert activity.swap_status == "pending"
     assert activity.is_swapped is False
     assert activity.alternate_name == "British Museum"

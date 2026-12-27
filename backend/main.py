@@ -4,7 +4,7 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from core.config import settings
-from routers import auth, trips, itinerary, weather, flights, notifications
+from routers import auth, trips, itinerary, weather, flights, notifications, personalisation
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +31,7 @@ async def global_exception_handler(request: Request, exc: Exception):
         content={"error": "An unexpected error occurred.", "code": "INTERNAL_ERROR"},
     )
 
+app.include_router(personalisation.router)
 app.include_router(auth.router)
 app.include_router(trips.router)
 app.include_router(itinerary.router)

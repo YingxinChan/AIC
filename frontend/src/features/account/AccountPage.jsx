@@ -7,6 +7,7 @@ import { logout as apiLogout } from '../auth/authApi'
 import { getTrips } from '../trips/tripsApi'
 import Button from '../../components/Button'
 import Card from '../../components/Card'
+import PreferenceEditor from '../preferences/PreferenceEditor'
 import Skeleton from '../../components/Skeleton'
 
 function formatMemberSince(createdAt) {
@@ -159,6 +160,11 @@ export default function AccountPage() {
         <div className="w-9 sm:w-11 shrink-0 barcode-strip-v text-white/70 bg-brand-950" aria-hidden="true" />
         <div className="w-2.5 sm:w-3 shrink-0 bg-surface" aria-hidden="true" />
       </div>
+
+      <Card className="p-6 space-y-4">
+        <h2 className="heading-3">Travel Preferences</h2>
+        <PreferenceEditor />
+      </Card>
 
       {/* Quick links — a small account hub rather than a single dead-end card */}
       <Card className="p-2">

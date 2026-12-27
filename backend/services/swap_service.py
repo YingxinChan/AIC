@@ -7,6 +7,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from core.config import settings
 from models.activity import Activity
 from models.trip import Trip
+from schemas.personalisation import Preferences
+from services.personalisation_constants import CATEGORY_SCHEMA, activity_categories
+from services.personalisation_prompt import build_preference_prompt
+
 from services import swap_history
 
 MODEL = "claude-haiku-4-5"
@@ -18,6 +22,7 @@ MAX_SWAP_ATTEMPTS = 3
 ALTERNATE_ACTIVITY_SCHEMA = {
     "type": "object",
     "properties": {
+        "categories": CATEGORY_SCHEMA,
         "name": {"type": "string"},
         "location": {"type": "string"},
         "lat": {"type": "number"},
@@ -28,7 +33,7 @@ ALTERNATE_ACTIVITY_SCHEMA = {
         # system prompt below), not assumed to always be indoor.
         "type": {"type": "string", "enum": ["indoor", "outdoor"]},
     },
-    "required": ["name", "location", "lat", "lng", "type"],
+    "required": ["name", "location", "lat", "lng", "type", "categories"],
     "additionalProperties": False,
 }
 
@@ -58,6 +63,7 @@ DECLINED_GUIDANCE = (
 async def find_alternative_activity(
     activity: Activity, trip: Trip, reason: str, exclude_names: list[str] = (),
     declined_names: list[str] = (),
+    *, preferences: Preferences | None = None,
 ) -> dict:
     """Ask Claude for one real alternative to replace a weather-affected activity.
 
@@ -99,6 +105,11 @@ async def find_alternative_activity(
             f' The rest of this trip already includes: {", ".join(other_activities)}. '
             f'Do not suggest any of those — pick something different.'
         )
+
+    if preferences is not None:
+        guidance = build_preference_prompt(preferences)
+        if guidance:
+            content += " " + guidance
 
     declined = [n for n in declined_names if n and n != activity.name]
     if declined:
@@ -161,6 +172,7 @@ async def suggest_swap(
     activity.swap_attempts = (activity.swap_attempts or 0) + 1
     activity.swap_status = "pending"
     activity.swap_resolved_at = None
+    activity.alternate_categories = activity_categories(alternate.get("categories"))
     activity.alternate_name = alternate["name"]
     activity.alternate_location = alternate["location"]
     activity.alternate_lat = alternate["lat"]
@@ -214,7 +226,7 @@ async def accept_swap(db: AsyncSession, activity: Activity) -> None:
 
 
 async def reject_swap(db: AsyncSession, activity: Activity) -> None:
-    """The user kept the original plan. The alternate_* fields stay on the
+    """The user kept the original plan. The alternate venue stays on the
     row as a record of what was declined; auto_swap_service never
     re-suggests a rejected activity."""
     await swap_history.resolve_open(db, activity.id, "rejected")
@@ -237,6 +249,7 @@ def clear_suggestion(activity: Activity) -> None:
     """Drop a suggestion's fields without committing (callers own the commit):
     the weather cleared, or the user edited the activity themselves. Callers
     close the history row first — see withdraw_suggestion()."""
+    activity.alternate_categories = None
     activity.swap_status = ""
     activity.swap_resolved_at = None
     activity.swap_attempts = 0
@@ -271,6 +284,7 @@ async def revert_activity(
     weather_rules.should_revert()'s dominant_metric/score_trace, kept for
     the same auditability reason suggest_swap() keeps swap_reason/
     swap_score_trace."""
+    activity.alternate_categories = None
     activity.is_swapped = False
     activity.alternate_name = ""
     activity.alternate_location = ""

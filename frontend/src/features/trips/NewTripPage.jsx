@@ -1,10 +1,12 @@
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { AnimatePresence, motion } from 'framer-motion'
 import {
   MapPin, Calendar, Building2, Camera, Plane, CalendarPlus, ArrowLeft, ArrowRight, Pencil,
   ClipboardCheck, Check,
 } from 'lucide-react'
+import NewTripPreferences from '../preferences/NewTripPreferences'
+import { saveTripPreferences } from '../preferences/preferencesApi'
 import ErrorMessage from '../../components/ErrorMessage'
 import HotelSearchInput from '../../components/HotelSearchInput'
 import CitySearchInput from '../../components/CitySearchInput'
@@ -12,7 +14,7 @@ import Input, { Textarea } from '../../components/Input'
 import Button from '../../components/Button'
 import { useToast } from '../../components/Toast'
 import { SPRING_SOFT, SPRING_POP, GRID_VARIANTS, ITEM_VARIANTS } from '../../lib/motion'
-import { createTrip, selectFlight } from './tripsApi'
+import { createTrip, getTrip, selectFlight } from './tripsApi'
 import { useTripDraft } from './useTripDraft'
 import { cityOnly } from '../../lib/format'
 
@@ -45,12 +47,19 @@ export default function NewTripPage() {
   const toast = useToast()
   const { draft, updateDraft, clearDraft } = useTripDraft()
 
+  const [submitting, setSubmitting] = useState(false)
+  const [errorMessage, setErrorMessage] = useState('')
+
+  const submitLock = useRef(false)
   // Persisted on the same sessionStorage draft as everything else (see
   // useTripDraft) via updateDraft, rather than local component state — a
   // trip to /trips/new/flights/outbound and back remounts this component
   // from scratch, and only the draft survives that round-trip.
   const step = draft._step ?? 0
-  const goTo = (index) => updateDraft({ _step: index })
+  const setupLocked = submitting || Boolean(draft.createdTripId)
+  const goTo = (index) => {
+    if (!setupLocked) updateDraft({ _step: index })
+  }
   const back = () => goTo(Math.max(0, step - 1))
   const next = () => goTo(Math.min(STEPS.length - 1, step + 1))
 
@@ -112,9 +121,6 @@ export default function NewTripPage() {
     navigate('/trips/new/flights/outbound')
   }
 
-  const [submitting, setSubmitting] = useState(false)
-  const [errorMessage, setErrorMessage] = useState('')
-
   const handleSubmit = async (e) => {
     e.preventDefault()
     // Pressing Enter in an input can trigger the form's submit natively
@@ -131,21 +137,39 @@ export default function NewTripPage() {
       setErrorMessage('Return date must be after the departure date.')
       return
     }
+    if (submitLock.current) return
+    submitLock.current = true
     setSubmitting(true)
     setErrorMessage('')
+    let tripId = draft.createdTripId
     try {
-      const trip = await createTrip({
-        name: `${cityOnly(draft.destination)} Trip`,
-        destination: draft.destination,
-        origin: draft.origin,
-        start_date: draft.startDate,
-        end_date: draft.endDate,
-        hotel_address: (draft.hotelAddress || '').trim(),
-        original_plan: draft.placesToVisit,
-      })
+      if (tripId) {
+        // A tab's draft can outlive a login. Verify access with the current session,
+        // even when there are no flights or preferences left to write.
+        try {
+          await getTrip(tripId)
+        } catch (error) {
+          if (error.response?.status !== 404) throw error
+          clearDraft()
+          setErrorMessage('The saved trip is unavailable for this account. Start a new trip.')
+          return
+        }
+      } else {
+        const trip = await createTrip({
+          name: `${cityOnly(draft.destination)} Trip`,
+          destination: draft.destination,
+          origin: draft.origin,
+          start_date: draft.startDate,
+          end_date: draft.endDate,
+          hotel_address: (draft.hotelAddress || '').trim(),
+          original_plan: draft.placesToVisit,
+        })
+        tripId = trip.id
+        updateDraft({ createdTripId: tripId })
+      }
 
       if (draft.outboundFlight) {
-        await selectFlight(String(trip.id), {
+        await selectFlight(String(tripId), {
           leg: 'arrival',
           flight_number: draft.outboundFlight.flight_number,
           airline: draft.outboundFlight.airline,
@@ -154,7 +178,7 @@ export default function NewTripPage() {
         })
       }
       if (draft.returnFlight) {
-        await selectFlight(String(trip.id), {
+        await selectFlight(String(tripId), {
           leg: 'departure',
           flight_number: draft.returnFlight.flight_number,
           airline: draft.returnFlight.airline,
@@ -163,11 +187,19 @@ export default function NewTripPage() {
         })
       }
 
+      if (draft.preferences != null) {
+        await saveTripPreferences(tripId, draft.preferences, Boolean(draft.rememberPreferences))
+      }
       clearDraft()
       toast.show('Trip created — let\'s check the forecast', 'celebration')
-      navigate(`/trips/${trip.id}`)
+      navigate(`/trips/${tripId}`)
     } catch (error) {
-      setErrorMessage(error.response?.data?.detail || 'Something went wrong while planning your trip.')
+      const detail = error.response?.data?.detail
+      setErrorMessage(tripId
+        ? 'Your trip was created. Retry setup to finish saving your choices for this trip.'
+        : typeof detail === 'string' ? detail : 'Something went wrong while planning your trip.')
+    } finally {
+      submitLock.current = false
       setSubmitting(false)
     }
   }
@@ -187,7 +219,7 @@ export default function NewTripPage() {
           corners below. */}
       <form onSubmit={handleSubmit} className="rounded-2xl bg-surface shadow-ticket flex">
       <div className="p-6 sm:p-8 flex-1 min-w-0">
-        {step > 0 && (
+        {step > 0 && !setupLocked && (
           <button type="button" onClick={back} className="flex items-center gap-1 text-sm text-ink-muted hover:text-ink font-medium mb-3">
             <ArrowLeft size={15} /> Back
           </button>
@@ -215,7 +247,7 @@ export default function NewTripPage() {
                   type="button"
                   role="tab"
                   onClick={() => goTo(index)}
-                  disabled={isFuture}
+                  disabled={isFuture || setupLocked}
                   aria-current={isCurrent ? 'step' : undefined}
                   aria-selected={isCurrent}
                   className={`shrink-0 flex items-center gap-1 px-2.5 py-1.5 rounded-full font-mono text-[10px] tracking-wide uppercase transition-colors disabled:cursor-default focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500 focus-visible:ring-offset-2 ${
@@ -388,20 +420,23 @@ export default function NewTripPage() {
             {STEPS[step] === 'review' && (
               <div className="space-y-4">
                 <p className="heading-3">Ready to go?</p>
-                <motion.div
-                  variants={GRID_VARIANTS}
-                  initial="hidden"
-                  animate="show"
-                  className="rounded-xl bg-surface-sunken ring-1 ring-brand-100 divide-y divide-brand-100"
-                >
-                  <ReviewRow label={`${draft.origin} → ${draft.destination}`} sub={`${draft.startDate} → ${draft.endDate}`} onEdit={() => goTo(0)} />
-                  <ReviewRow
-                    label={bothFlightsPicked ? `${draft.outboundFlight.airline} · ${draft.outboundFlight.flight_number}` : (draft.flightNumber || 'No flight added')}
-                    onEdit={() => goTo(FLIGHT_STEP)}
-                  />
-                  <ReviewRow label={draft.hotelAddress || 'No hotel added'} onEdit={() => goTo(HOTEL_STEP)} />
-                  <ReviewRow label={draft.placesToVisit || 'No places added yet'} onEdit={() => goTo(PLACES_STEP)} />
-                </motion.div>
+                <fieldset disabled={setupLocked} className="space-y-4 min-w-0">
+                  <motion.div
+                    variants={GRID_VARIANTS}
+                    initial="hidden"
+                    animate="show"
+                    className="rounded-xl bg-surface-sunken ring-1 ring-brand-100 divide-y divide-brand-100"
+                  >
+                    <ReviewRow label={`${draft.origin} → ${draft.destination}`} sub={`${draft.startDate} → ${draft.endDate}`} onEdit={() => goTo(0)} />
+                    <ReviewRow
+                      label={bothFlightsPicked ? `${draft.outboundFlight.airline} · ${draft.outboundFlight.flight_number}` : (draft.flightNumber || 'No flight added')}
+                      onEdit={() => goTo(FLIGHT_STEP)}
+                    />
+                    <ReviewRow label={draft.hotelAddress || 'No hotel added'} onEdit={() => goTo(HOTEL_STEP)} />
+                    <ReviewRow label={draft.placesToVisit || 'No places added yet'} onEdit={() => goTo(PLACES_STEP)} />
+                  </motion.div>
+                  <NewTripPreferences draft={draft} updateDraft={updateDraft} />
+                </fieldset>
               </div>
             )}
 
@@ -415,7 +450,7 @@ export default function NewTripPage() {
             <div className="mt-6">
               {STEPS[step] === 'review' ? (
                 <Button type="submit" disabled={submitting || datesInvalid} className="w-full">
-                  <CalendarPlus size={16} /> {submitting ? 'Planning...' : 'Plan My Trip'}
+                  <CalendarPlus size={16} /> {submitting ? 'Planning...' : draft.createdTripId ? 'Retry setup' : 'Plan My Trip'}
                 </Button>
               ) : STEPS[step] === 'flight' || STEPS[step] === 'hotel' || STEPS[step] === 'places' ? (
                 <Button type="button" variant={stepHasValue ? 'primary' : 'secondary'} onClick={next} className="w-full">

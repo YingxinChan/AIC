@@ -62,6 +62,9 @@ class Activity(Base):
     revert_reason: Mapped[str] = mapped_column(String(255), default="", server_default="")
     revert_score: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
 
+    original_categories: Mapped[list[str] | None] = mapped_column(JSON(none_as_null=True))
+    alternate_categories: Mapped[list[str] | None] = mapped_column(JSON(none_as_null=True))
+
     # The user's outcome on a weather-swap suggestion. "" = never suggested,
     # "pending" = Claude proposed an alternate (alternate_* filled in, but
     # is_swapped stays False and lat/lng/type are untouched until the user

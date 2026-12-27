@@ -2,15 +2,21 @@ import { render, screen, fireEvent, waitFor } from '@testing-library/react'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import { vi } from 'vitest'
 import NewTripPage from './NewTripPage'
-import { createTrip, selectFlight } from './tripsApi'
+import { createTrip, getTrip, selectFlight } from './tripsApi'
+
+import { getProfile, saveTripPreferences } from '../preferences/preferencesApi'
+
+vi.mock('../preferences/preferencesApi', () => ({ getProfile: vi.fn(), saveTripPreferences: vi.fn() }))
 
 vi.mock('./tripsApi', () => ({
   createTrip: vi.fn(),
+  getTrip: vi.fn(),
   selectFlight: vi.fn(),
 }))
 
 beforeEach(() => {
   sessionStorage.clear()
+  getProfile.mockResolvedValue({ interests: [], environment_preference: 'balanced' })
 })
 
 afterEach(() => {
@@ -188,6 +194,7 @@ test('reaching Review by answering the required questions and skipping every opt
   await waitFor(() => expect(createTrip).toHaveBeenCalled())
   expect(selectFlight).not.toHaveBeenCalled()
   await screen.findByText('Itinerary page')
+  expect(saveTripPreferences).not.toHaveBeenCalled()
 })
 
 test('submitting from Review creates the trip, attaches both flights, and goes to the itinerary page', async () => {
@@ -271,4 +278,51 @@ test('pressing Enter on an early question advances to the next question instead 
 
   expect(createTrip).not.toHaveBeenCalled()
   expect(await screen.findByText(/where are you headed/i)).toBeInTheDocument()
+})
+
+test('persists an explicit empty override before opening the itinerary, retrying the same trip after reload', async () => {
+  createTrip.mockResolvedValue({ id: 41 })
+  getProfile.mockResolvedValue({ interests: ['shopping'], environment_preference: 'indoor' })
+  saveTripPreferences.mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce({})
+  sessionStorage.setItem('tripDraft', JSON.stringify({
+    destination: 'Tokyo', origin: 'London', startDate: '2027-05-01', endDate: '2027-05-05', _step: 6,
+  }))
+  const page = renderPage()
+  const customise = await screen.findByLabelText('Customise for this trip')
+  await waitFor(() => expect(customise).toBeEnabled())
+  fireEvent.click(customise)
+  expect(screen.getByLabelText('Indoors')).toBeChecked()
+  expect(screen.getByLabelText('Shopping')).toBeChecked()
+  fireEvent.click(screen.getByLabelText('Shopping'))
+  fireEvent.click(screen.getByLabelText('A mix of both'))
+  fireEvent.click(screen.getByLabelText('Save these choices to my account'))
+  fireEvent.click(screen.getByRole('button', { name: 'Plan My Trip' }))
+  expect(await screen.findByText(/your trip was created/i)).toBeInTheDocument()
+  expect(screen.queryByText('Itinerary page')).not.toBeInTheDocument()
+  expect(createTrip.mock.invocationCallOrder[0]).toBeLessThan(saveTripPreferences.mock.invocationCallOrder[0])
+  page.unmount()
+  getTrip.mockResolvedValueOnce({ id: 41 })
+  renderPage()
+  fireEvent.click(await screen.findByRole('button', { name: 'Retry setup' }))
+  await screen.findByText('Itinerary page')
+  expect(getTrip).toHaveBeenCalledWith(41)
+  expect(createTrip).toHaveBeenCalledTimes(1)
+  expect(saveTripPreferences).toHaveBeenCalledTimes(2)
+  expect(saveTripPreferences).toHaveBeenLastCalledWith(41, { interests: [], environment_preference: 'balanced' }, true)
+})
+
+test('retry checks current account ownership even when setup has no writes left', async () => {
+  sessionStorage.setItem('tripDraft', JSON.stringify({ _step: 6, createdTripId: 41 }))
+  getTrip.mockRejectedValueOnce(new Error('offline')).mockRejectedValueOnce({ response: { status: 404 } })
+  renderPage()
+  fireEvent.click(await screen.findByRole('button', { name: 'Retry setup' }))
+  await screen.findByText(/retry setup to finish/i)
+  expect(JSON.parse(sessionStorage.getItem('tripDraft')).createdTripId).toBe(41)
+  fireEvent.click(screen.getByRole('button', { name: 'Retry setup' }))
+  await screen.findByText(/unavailable for this account/i)
+  expect(sessionStorage.getItem('tripDraft')).toBeNull()
+  expect(screen.queryByText('Itinerary page')).not.toBeInTheDocument()
+  expect(createTrip).not.toHaveBeenCalled()
+  expect(selectFlight).not.toHaveBeenCalled()
+  expect(saveTripPreferences).not.toHaveBeenCalled()
 })

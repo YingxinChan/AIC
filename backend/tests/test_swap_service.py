@@ -332,10 +332,12 @@ def test_accept_swap_marks_it_applied_and_records_the_outcome():
 
 
 def test_reject_swap_keeps_the_original_plan_and_records_the_outcome():
-    activity = _suggested()
+    activity = _suggested(alternate={**_INDOOR_ALTERNATE, "categories": ["architecture"]})
+    assert activity.alternate_categories == ["architecture"]
 
     asyncio.run(swap_service.reject_swap(AsyncMock(), activity))
 
+    assert activity.alternate_categories == ["architecture"]
     assert activity.swap_status == "rejected"
     assert activity.swap_resolved_at is not None
     assert not activity.is_swapped  # unsaved row: None, not False
@@ -345,10 +347,47 @@ def test_reject_swap_keeps_the_original_plan_and_records_the_outcome():
     assert activity.alternate_name == "British Museum"
 
 
-def test_clear_suggestion_resets_every_suggestion_field():
-    activity = _suggested()
+def test_rejected_suggestion_keeps_venue_and_categories_through_reopen_and_accept():
+    activity = _activity(is_swapped=False, original_categories=["nature_parks"])
+    db = _db()
+    alternate = {**_INDOOR_ALTERNATE, "categories": ["art_museums", "architecture"]}
+    asyncio.run(swap_service.suggest_swap(db, activity, alternate, "Heavy rain"))
 
+    def check_plan(status):
+        assert activity.swap_status == status
+        assert (activity.name, activity.location) == ("Hyde Park Walk", "Hyde Park")
+        assert activity.original_categories == ["nature_parks"]
+        assert (activity.alternate_name, activity.alternate_location) == ("British Museum", "Great Russell St")
+        assert activity.alternate_categories == ["art_museums", "architecture"]
+        assert activity.swap_attempts == 1
+        if status == "accepted":
+            assert activity.is_swapped
+            assert (activity.type, activity.lat, activity.lng) == ("indoor", 51.5194, -0.1270)
+        else:
+            assert not activity.is_swapped
+            assert (activity.type, activity.lat, activity.lng) == ("outdoor", 51.5073, -0.1657)
+
+    check_plan("pending")
+    asyncio.run(swap_service.reject_swap(db, activity))
+    check_plan("rejected")
+    asyncio.run(swap_service.reopen_swap(db, activity))
+    check_plan("pending")
+    asyncio.run(swap_service.accept_swap(db, activity))
+    check_plan("accepted")
+
+
+def test_new_suggestion_with_invalid_categories_drops_previous_classification():
+    activity = _suggested(alternate={**_INDOOR_ALTERNATE, "categories": ["architecture"]})
+    alternate = {**_INDOOR_ALTERNATE, "categories": ["architecture", "retired_category"]}
+    asyncio.run(swap_service.suggest_swap(_db(), activity, alternate, "Heavy rain"))
+    assert activity.swap_status == "pending"
+    assert activity.alternate_categories is None
+
+
+def test_clear_suggestion_resets_every_suggestion_field():
+    activity = _suggested(alternate={**_INDOOR_ALTERNATE, "categories": ["architecture"]})
     swap_service.clear_suggestion(activity)
+    assert activity.alternate_categories is None
 
     assert activity.swap_status == ""
     assert activity.swap_resolved_at is None
@@ -379,6 +418,33 @@ def test_revert_activity_sets_revert_audit_fields():
     assert (activity.lat, activity.lng) == (51.5073, -0.1657)
     assert activity.type == "outdoor"
 
+
+def test_personalised_replacement_and_reversion(monkeypatch):
+    from schemas.personalisation import Preferences
+
+    claude = _mock_claude(monkeypatch, alternate={
+        "name": "Gallery", "location": "High St", "lat": 51.5, "lng": -0.1,
+        "type": "indoor", "categories": ["art_museums", "art_museums"],
+    })
+    activity = _activity(original_categories=["nature_parks"])
+    alternate = asyncio.run(swap_service.find_alternative_activity(
+        activity, _trip(), "Heavy rain", exclude_names=["Museum"],
+        preferences=Preferences(interests=["art_museums"], environment_preference="outdoor"),
+    ))
+    request = claude.messages.create.call_args.kwargs
+    prompt = request["messages"][0]["content"]
+    assert "art galleries and museums" in prompt and "favor outdoor" in prompt
+    assert "Heavy rain" in prompt and "Museum" in prompt
+    assert "Choose indoor if the problem is weather generally" in request["system"]
+    db = _db()
+    asyncio.run(swap_service.suggest_swap(db, activity, alternate, "Heavy rain"))
+    assert activity.alternate_categories == ["art_museums"]
+    asyncio.run(swap_service.accept_swap(db, activity))
+    assert activity.original_categories == ["nature_parks"]
+    assert activity.alternate_categories == ["art_museums"]
+    asyncio.run(swap_service.revert_activity(AsyncMock(), activity))
+    assert activity.original_categories == ["nature_parks"]
+    assert activity.alternate_categories is None
 
 def _db():
     db = MagicMock()

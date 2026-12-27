@@ -5,6 +5,7 @@ import {
   Plane, Building2, CheckCircle2, CalendarPlus, RefreshCw, ChevronDown, ChevronUp,
 } from 'lucide-react'
 import Button from '../../components/Button'
+import PreferenceEditor from '../preferences/PreferenceEditor'
 import Card from '../../components/Card'
 import { SPRING_SOFT } from '../../lib/motion'
 
@@ -69,6 +70,7 @@ export default function TripSidebar({
   selectedDate,
   onSelectDate,
 }) {
+  const [showPreferences, setShowPreferences] = useState(null)
   const [daysExpanded, setDaysExpanded] = useState(false)
   const showAllDays = daysExpanded || tripDates.indexOf(selectedDate) >= DAY_PREVIEW_COUNT
   const visibleDates = showAllDays ? tripDates : tripDates.slice(0, DAY_PREVIEW_COUNT)
@@ -181,6 +183,13 @@ export default function TripSidebar({
             )}
           </div>
         </div>
+      </Card>
+      <Card className="p-4">
+        <button type="button" aria-expanded={Boolean(showPreferences)} onClick={() => setShowPreferences(!showPreferences)}
+          className="w-full flex items-center justify-between font-medium text-brand-700">
+          Travel preferences {showPreferences ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
+        </button>
+        {showPreferences !== null && <div hidden={!showPreferences} className="mt-4"><PreferenceEditor key={tripId} tripId={tripId} /></div>}
       </Card>
     </aside>
   )

@@ -12,6 +12,9 @@ from models.activity import Activity
 from models.trip import Trip
 from schemas.itinerary import CreateActivityRequest, UpdateActivityRequest
 from services import geocoding_service, swap_history, swap_service
+from services.personalisation_constants import CATEGORY_SCHEMA, activity_categories
+from services.personalisation_prompt import build_preference_prompt
+from services.personalisation_service import resolve_trip_preferences
 from services.weather_rules import ACTIVE_RULES, RainRule
 from services.weather_service import (
     FORECAST_HORIZON_DAYS,
@@ -38,6 +41,7 @@ ITINERARY_SCHEMA = {
                         "items": {
                             "type": "object",
                             "properties": {
+                                "categories": CATEGORY_SCHEMA,
                                 "name": {"type": "string"},
                                 "type": {"type": "string", "enum": ["indoor", "outdoor"]},
                                 "time_slot": {"type": "string"},
@@ -55,7 +59,7 @@ ITINERARY_SCHEMA = {
                             },
                             "required": [
                                 "name", "type", "time_slot", "location", "description",
-                                "lat", "lng", "weather_sensitivity",
+                                "lat", "lng", "weather_sensitivity", "categories",
                             ],
                             "additionalProperties": False,
                         },
@@ -296,6 +300,8 @@ async def get_itinerary(trip_id: int, db: AsyncSession, user_id: int) -> dict:
     for a in activities:
         days.setdefault(a.day_date.isoformat(), []).append({
             "id": a.id,
+            "original_categories": a.original_categories,
+            "alternate_categories": a.alternate_categories,
             "day_date": a.day_date,
             "name": a.name,
             "type": a.type,
@@ -476,6 +482,11 @@ async def generate_itinerary(trip_id: int, db: AsyncSession, user_id: int) -> di
             f"affected day's plan around them: " + "; ".join(fixed_lines) + "."
         )
 
+    preferences = await resolve_trip_preferences(db, trip)
+    guidance = build_preference_prompt(preferences.effective_preferences)
+    if guidance:
+        content += " " + guidance
+
     try:
         response = await client.messages.create(
             model=MODEL,
@@ -554,6 +565,7 @@ async def generate_itinerary(trip_id: int, db: AsyncSession, user_id: int) -> di
             db.add(Activity(
                 trip_id=trip_id, day_date=day_date,
                 weather_sensitivity=",".join(weather_sensitivity),
+                original_categories=activity_categories(activity.pop("categories", None)),
                 **activity,
             ))
     await db.commit()
@@ -608,6 +620,9 @@ async def update_activity(
         ("name" in data and data["name"] != current_name)
         or ("location" in data and data["location"] != current_location)
     )
+    if identity_changed:
+        activity.original_categories = None
+        activity.alternate_categories = None
     # Resubmitted unchanged on a swapped activity, name/location hold the
     # *alternate* — writing them back would overwrite the original plan with
     # the replacement (and break revert). Not a rename, so don't touch them.
@@ -819,10 +834,12 @@ async def suggest_another_for_user(trip_id: int, activity_id: int, db: AsyncSess
             exclude.add(other.alternate_name)
     exclude.discard("")
 
+    preferences = await resolve_trip_preferences(db, trip)
     try:
         alternate = await swap_service.find_alternative_activity(
             activity, trip, activity.swap_reason,
             exclude_names=sorted(exclude), declined_names=declined,
+            preferences=preferences.effective_preferences,
         )
     except Exception:
         raise HTTPException(

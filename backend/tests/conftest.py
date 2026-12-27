@@ -95,3 +95,15 @@ def pytest_sessionfinish(session, exitstatus):
             await db.commit()
 
     asyncio.run(cleanup())
+
+
+@pytest.fixture
+def invalidate_trip_override():
+    """Simulate persisted data from an older taxonomy, bypassing API write validation."""
+    async def store(trip_id):
+        async with _TestSessionLocal() as db:
+            trip = await db.get(Trip, trip_id)
+            trip.preferences = {"interests": ["retired_category"]}
+            await db.commit()
+
+    return lambda trip_id: asyncio.run(store(trip_id))
