@@ -13,6 +13,7 @@ class UserOut(BaseModel):
     id: int
     email: EmailStr
     created_at: datetime
+    is_admin: bool = False
 
 class AuthOut(BaseModel):
     user: UserOut

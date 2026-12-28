@@ -34,3 +34,29 @@ test('renders outlet when authenticated', () => {
   )
   expect(screen.getByText('Protected')).toBeInTheDocument()
 })
+
+function renderAt(path, user) {
+  vi.spyOn(useAuthModule, 'useAuth').mockReturnValue({ user, loading: false, login: vi.fn(), logout: vi.fn() })
+  render(
+    <MemoryRouter initialEntries={[path]}>
+      <Routes>
+        <Route element={<ProtectedRoute admin />}>
+          <Route path="/admin" element={<div>Admin page</div>} />
+        </Route>
+        <Route element={<ProtectedRoute />}>
+          <Route path="/dashboard" element={<div>User page</div>} />
+        </Route>
+      </Routes>
+    </MemoryRouter>
+  )
+}
+
+test('sends an admin who opens a user page to /admin', () => {
+  renderAt('/dashboard', { id: 1, is_admin: true })
+  expect(screen.getByText('Admin page')).toBeInTheDocument()
+})
+
+test('sends a normal user who opens /admin to /dashboard', () => {
+  renderAt('/admin', { id: 1, is_admin: false })
+  expect(screen.getByText('User page')).toBeInTheDocument()
+})

@@ -15,6 +15,7 @@ import ItineraryPage from './features/trips/ItineraryPage'
 import FlightSelectPage from './features/flights/FlightSelectPage'
 import AccountPage from './features/account/AccountPage'
 import SubscriptionPage from './features/account/SubscriptionPage'
+import AdminDashboardPage from './features/admin/AdminDashboardPage'
 
 export default function App() {
   return (
@@ -27,6 +28,9 @@ export default function App() {
               <Route element={<AuthLayout />}>
                 <Route path="/login" element={<LoginPage />} />
                 <Route path="/register" element={<RegisterPage />} />
+              </Route>
+              <Route element={<ProtectedRoute admin />}>
+                <Route path="/admin" element={<AdminDashboardPage />} />
               </Route>
               <Route element={<ProtectedRoute />}>
                 <Route element={<AppLayout />}>

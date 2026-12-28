@@ -2,7 +2,10 @@ import { Navigate, Outlet } from 'react-router-dom'
 import { useAuth } from '../features/auth/useAuth'
 import PageLoader from './PageLoader'
 
-export default function ProtectedRoute() {
+// Guards both the traveller pages and, with `admin`, the admin page. Each kind of
+// account is sent to its own home. This is only navigation: the server is what
+// protects admin data (see require_admin in backend/core/security.py).
+export default function ProtectedRoute({ admin = false }) {
   const { user, loading } = useAuth()
   if (loading) {
     // This is the single most-frequently-seen loading state in the app —
@@ -16,5 +19,6 @@ export default function ProtectedRoute() {
     )
   }
   if (!user) return <Navigate to="/login" replace />
+  if (Boolean(user.is_admin) !== admin) return <Navigate to={user.is_admin ? '/admin' : '/dashboard'} replace />
   return <Outlet />
 }
