@@ -197,7 +197,7 @@ def test_the_travellers_idea_is_kept_and_flagged_not_replaced_when_it_is_closed(
     assert client.messages.create.await_count == 1  # never sent to be replaced
 
 
-def test_the_travellers_idea_that_google_cannot_find_is_still_in_the_itinerary(auth_client, monkeypatch):
+def test_the_travellers_idea_that_google_cannot_find_is_still_in_the_itinerary_and_left_unchecked(auth_client, monkeypatch):
     client = _setup(monkeypatch, [_place("g1", "British Museum")],
                     _reply([_act("", name="My Aunt's Allotment")], []))
     _fake_lookup(monkeypatch, [])
@@ -205,7 +205,8 @@ def test_the_travellers_idea_that_google_cannot_find_is_still_in_the_itinerary(a
     trip_id, _ = _generate(auth_client, original_plan="visit my aunt's allotment")
 
     saved = _get_activity_by_name(trip_id, "My Aunt's Allotment")
-    assert saved.validation_status == "not_found" and saved.place_id == ""
+    # Not a finding: failing to look something up says nothing about it, so no warning is shown.
+    assert (saved.validation_status, saved.validation_note, saved.place_id) == ("", "", "")
     assert client.messages.create.await_count == 1
 
 

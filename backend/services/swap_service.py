@@ -249,6 +249,12 @@ async def accept_swap(db: AsyncSession, activity: Activity) -> None:
     # spot (see the system prompt above) — it must not be assumed indoor.
     if activity.alternate_type:
         activity.type = activity.alternate_type
+    # The place fields described the original; the card now shows the alternate, which was
+    # already open at this slot when it was suggested. A later move rechecks it.
+    activity.place_id = activity.alternate_place_id
+    activity.validation_status = ""
+    activity.validation_note = ""
+    activity.validated_at = None
     await db.commit()
 
 
@@ -317,6 +323,11 @@ async def revert_activity(
     activity.alternate_name = ""
     activity.alternate_location = ""
     activity.alternate_place_id = ""
+    # The stored place check described the alternate; the original isn't rechecked here.
+    activity.place_id = ""
+    activity.validation_status = ""
+    activity.validation_note = ""
+    activity.validated_at = None
     activity.swap_reason = ""
     activity.swap_score_trace = None
     activity.reverted_at = datetime.utcnow()

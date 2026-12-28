@@ -1,9 +1,16 @@
 """Places users add or edit by hand: looked up and flagged, never changed or removed."""
+import asyncio
+from datetime import timedelta
+
 import pytest
 
-from services import places_service
+from models.activity import Activity
+from services import places_service, swap_service
 from services.places_service import Place, PlacesUnavailable
-from tests.test_itinerary import _create_trip, _get_activity_by_name
+from tests.conftest import _TestSessionLocal
+from tests.test_itinerary import (
+    TODAY, _create_trip, _get_activity_by_name, _get_activity_row, _seed_swap_activity, _swap_trip, _swap_url,
+)
 
 SAT, SUN = "2026-08-01", "2026-08-02"  # the default test trip's two days
 
@@ -149,3 +156,75 @@ def test_an_edit_that_changes_nothing_relevant_makes_no_google_request_and_keeps
                  lat=51.56, lng=-0.16, time_slot="11:00 - 13:00")
     assert calls == []
     assert _find(body, "Hampstead Heath")["validation_status"] == "verified"
+
+
+# --- retiming during a Google outage, and swapped activities ---------------------------
+
+def test_retiming_while_google_is_down_clears_the_stale_result_but_remembers_which_place_it_is(auth_client, monkeypatch):
+    _google(monkeypatch, [_place("heath", "Hampstead Heath")])
+    trip_id, body = _add(auth_client)
+    activity_id = _find(body, "Hampstead Heath")["id"]
+
+    _google(monkeypatch, PlacesUnavailable("down"))
+    _edit(auth_client, trip_id, activity_id, time_slot="14:00 - 16:00")
+
+    saved = _get_activity_by_name(trip_id, "Hampstead Heath")
+    assert saved.place_id == "heath"  # the place itself didn't change
+    assert (saved.validation_status, saved.validation_note, saved.validated_at) == ("", "", None)  # but the old verdict was for the old time
+
+
+def test_accepting_a_swap_makes_the_place_fields_describe_the_venue_the_card_now_shows(auth_client):
+    trip_id = _swap_trip(auth_client)
+    activity_id = _seed_swap_activity(
+        trip_id, place_id="hydepark", validation_status="closed_at_time", validation_note="was about the park",
+        alternate_place_id="britishmuseum",
+    )
+
+    assert auth_client.post(_swap_url(trip_id, activity_id, "accept")).status_code == 200
+
+    row = _get_activity_row(activity_id)
+    assert row.place_id == "britishmuseum"
+    assert (row.validation_status, row.validation_note, row.validated_at) == ("", "", None)
+
+
+def test_moving_an_accepted_swap_to_a_day_its_new_venue_is_closed_flags_it(auth_client, monkeypatch):
+    tomorrow = TODAY + timedelta(days=1)
+    _google(monkeypatch, [_place("britishmuseum", "British Museum", closed_days=((tomorrow.weekday() + 1) % 7,))])
+    trip_id = _swap_trip(auth_client)
+    activity_id = _seed_swap_activity(trip_id, swap_status="accepted", alternate_place_id="britishmuseum")
+
+    body = _edit(auth_client, trip_id, activity_id, day_date=tomorrow.isoformat())
+
+    flagged = next(a for d in body["days"] for a in d["activities"] if a["id"] == activity_id)
+    assert flagged["validation_status"] == "closed_that_day"
+    row = _get_activity_row(activity_id)
+    assert (row.name, row.is_swapped) == ("Hyde Park Walk", True)  # still the same swap, original plan intact
+
+
+def test_moving_an_accepted_swap_to_a_day_its_venue_is_open_flags_nothing(auth_client, monkeypatch):
+    _google(monkeypatch, [_place("britishmuseum", "British Museum")])
+    trip_id = _swap_trip(auth_client)
+    activity_id = _seed_swap_activity(trip_id, swap_status="accepted", alternate_place_id="britishmuseum")
+
+    _edit(auth_client, trip_id, activity_id, day_date=(TODAY + timedelta(days=1)).isoformat())
+
+    assert _get_activity_row(activity_id).validation_status == "verified"
+
+
+def test_reverting_a_swap_clears_place_fields_that_described_the_alternate(auth_client):
+    trip_id = _swap_trip(auth_client)
+    activity_id = _seed_swap_activity(
+        trip_id, swap_status="accepted", alternate_place_id="britishmuseum", place_id="britishmuseum",
+        validation_status="closed_that_day", validation_note="Monday: Closed",
+    )
+
+    async def revert():
+        async with _TestSessionLocal() as db:
+            activity = await db.get(Activity, activity_id)
+            await swap_service.revert_activity(db, activity, "Weather cleared")
+
+    asyncio.run(revert())
+
+    row = _get_activity_row(activity_id)
+    assert (row.place_id, row.validation_status, row.validation_note, row.validated_at) == ("", "", "", None)
+    assert row.is_swapped is False

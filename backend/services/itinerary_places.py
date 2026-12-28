@@ -156,12 +156,23 @@ def find_failures(
     """(day index, activity index, problem) for every pick that isn't usable. Positions in
     `skip` (the traveller's own ideas) are never reported: they are kept as they are."""
     failures = []
+    # A place can only be in the trip once. The traveller's own ideas keep theirs, so a
+    # repeat of one is what gets redone.
+    seen = {
+        pid for d, day in enumerate(data["days"][:num_days]) for a, activity in enumerate(day["activities"])
+        if (d, a) in skip and (pid := activity.get("place_id"))
+    }
     for d, day in enumerate(data["days"][:num_days]):
         day_date = start + timedelta(days=d)
         for a, activity in enumerate(day["activities"]):
             if (d, a) in skip:
                 continue
             problem = _problem(activity, day_date, by_id)
+            pid = activity.get("place_id", "")
+            if not problem and pid in seen:
+                problem = "this place is already planned elsewhere in the trip"
+            if pid and not problem:
+                seen.add(pid)
             if problem:
                 failures.append((d, a, problem))
     return failures
@@ -194,11 +205,13 @@ def _tokens(text: str) -> frozenset[str]:
 
 
 def same_place(wanted: str, found: str, destination: str = "") -> bool:
-    """Is the place Google found the one the traveller named? Names match when they are the
-    same words, or when every distinctive word of one appears in the other. The kind-of-place
-    words and the destination's own name are ignored, so "Hyde Park" never matches "Regent's
-    Park", "Tower of London" never matches "London Eye", and "The British Museum" never matches
-    "The Shard". With nothing distinctive on either side only an exact match counts."""
+    """Is the place Google found the one the traveller named? Names match when they have the
+    same distinctive words, or when one has at least two and the other contains all of them
+    ("Hampstead Heath" and "Hampstead Heath Ponds"). The kind-of-place words and the
+    destination's own name are ignored, so "Hyde Park" never matches "Regent's Park", "Tower of
+    London" never matches "London Eye", and a single shared word never matches ("Hampstead
+    Heath" is not "Hampstead Theatre", "Borough Market" is not "Borough Tap House"). With
+    nothing distinctive on either side only an exact match counts."""
     a, b = _tokens(wanted), _tokens(found)
     if not a or not b:
         return False
@@ -208,7 +221,35 @@ def same_place(wanted: str, found: str, destination: str = "") -> bool:
     distinctive_a, distinctive_b = a - generic, b - generic
     if not distinctive_a or not distinctive_b:
         return False
-    return distinctive_a <= distinctive_b or distinctive_b <= distinctive_a
+    if distinctive_a == distinctive_b:
+        return True
+    smaller, larger = sorted((distinctive_a, distinctive_b), key=len)
+    return len(smaller) >= 2 and smaller <= larger
+
+
+def mentioned_in(text: str, name: str, destination: str = "") -> bool:
+    """Does the traveller's free text mention this place? True when every distinctive word of
+    its name appears in the text (every word, for a name made only of kind-of-place words such
+    as "Tower Bridge"). Errs towards yes: the worst case is a place that is kept and flagged
+    instead of replaced."""
+    needed = (_tokens(name) - _GENERIC - _tokens(destination)) or _tokens(name)
+    return bool(needed) and needed <= _tokens(text)
+
+
+def protect_own_ideas(
+    data: dict, num_days: int, by_id: dict[str, Place], own_ideas: str, destination: str,
+) -> set[tuple[int, int]]:
+    """Positions of listed picks that are things the traveller asked for in their own ideas.
+    Like unlisted ones they are never redone or replaced, only checked and flagged."""
+    positions: set[tuple[int, int]] = set()
+    if not own_ideas:
+        return positions
+    for d, day in enumerate(data["days"][:num_days]):
+        for a, activity in enumerate(day["activities"]):
+            place = by_id.get(activity.get("place_id", ""))
+            if place and mentioned_in(own_ideas, place.name, destination):
+                positions.add((d, a))
+    return positions
 
 
 def best_match(wanted: str, places: list[Place], destination: str = "") -> Place | None:
@@ -316,21 +357,33 @@ async def regenerate_failed(
             seen.add(slot)
             d, a, _ = failures[slot - 1]
             activity = data["days"][d]["activities"][a]
-            activity["place_id"] = r.get("place_id", "")
+            # Applied whole or not at all: an answer that isn't a listed place, or repeats one
+            # already in the trip, leaves the original pick exactly as it was.
+            place = by_id.get(r.get("place_id", ""))
+            elsewhere = {
+                other.get("place_id") for day in data["days"][:num_days] for other in day["activities"]
+                if other is not activity
+            }
+            if place is None or place.place_id in elsewhere:
+                continue
+            activity["place_id"] = place.place_id
             for field in _REPLACEMENT_FIELDS:
                 if field in r:
                     activity[field] = r[field]
-            place = by_id.get(activity["place_id"])
-            if place:
-                activity["name"] = place.name  # so a later round doesn't think it is still the old one
+            activity["name"] = place.name  # so a later round doesn't think it is still the old one
 
 
-def finalize(activity: dict, day: date, by_id: dict[str, Place]) -> None:
+def finalize(activity: dict, day: date, by_id: dict[str, Place], own_idea: bool = False) -> None:
     """Turn a picked activity into the fields we save: the real name, address and coordinates
     from Google plus the check result. A pick that isn't a listed place keeps Claude's own
-    description of it and is flagged as not found."""
+    description of it and is flagged as not found. The traveller's own idea that we couldn't
+    match (the lookup was skipped, Google failed, or it isn't a place) is left unchecked and
+    silent instead: failing to look something up isn't a finding about it."""
     place = by_id.get(activity.pop("place_id", ""))
     now = datetime.utcnow()
+    if place is None and own_idea:
+        activity.update(place_id="", validation_status="", validation_note="", validated_at=None)
+        return
     if place is None:
         activity.update(
             place_id="", validation_status=av.NOT_FOUND,

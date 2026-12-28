@@ -173,9 +173,9 @@ def test_a_failed_slot_is_replaced_with_a_valid_place():
 
 
 def test_the_fix_request_names_the_slot_the_problem_and_the_list():
-    by_id = {"bad": _place("bad", days=(2,)), "good": _place("good")}
+    by_id = {"bad": _place("bad", days=(2,)), "good": _place("good"), "fresh": _place("fresh")}
     data = _data([_activity("bad", name="Old"), _activity("good", slot="14:00 - 16:00", name="Other")])
-    client = _client({"replacements": [_replacement(1, "good")]})
+    client = _client({"replacements": [_replacement(1, "fresh")]})
 
     _fix(client, data, by_id)
 
@@ -297,9 +297,15 @@ def test_the_own_ideas_exception_is_added_only_when_the_traveller_wrote_ideas():
     ("British Museum", "The British Museum", True),
     ("Louvre", "Musée du Louvre", True),
     ("Park Güell", "Park Güell", True),
-    ("Heath", "Hampstead Heath", True),
+    ("Hampstead Heath", "Hampstead Heath Ponds", True),
     ("Borough Market", "Borough Market Cafe", True),
     # different places that only share a word
+    ("Heath", "Hampstead Heath", False),
+    ("Hampstead Heath", "Hampstead Theatre", False),
+    ("Camden Market", "Camden Arts Centre", False),
+    ("Borough Market", "Borough Tap House", False),
+    ("Lunch with Mia", "Mia", False),
+    ("Tate Modern", "Tate Britain", False),
     ("The British Museum", "The Shard", False),
     ("Hampstead Heath market", "Camden Market", False),
     ("Hyde Park", "Regent's Park", False),
@@ -417,3 +423,71 @@ def test_the_fix_request_tells_claude_to_keep_the_travellers_own_ideas():
     ))
     prompt = client.messages.create.call_args.kwargs["messages"][0]["content"]
     assert 'asked for these in their own ideas: "see the British Museum"' in prompt and "same place_id" in prompt
+
+
+# --- review fixes ----------------------------------------------------------
+
+def test_a_redo_naming_an_unlisted_place_leaves_the_original_pick_untouched():
+    by_id = {"bad": _place("bad", days=(2,))}
+    data = _data([_activity("bad", name="Old")])
+    before = dict(data["days"][0]["activities"][0])
+    ip_reply = {**_replacement(1, "ghost"), "description": "A different place", "type": "outdoor"}
+    _fix(_client({"replacements": [ip_reply]}, {"replacements": [ip_reply]}), data, by_id)
+    assert data["days"][0]["activities"][0] == before  # no half-applied mix of two venues
+
+
+def test_a_redo_repeating_a_place_already_in_the_trip_is_ignored():
+    by_id = {"bad": _place("bad", days=(2,)), "good": _place("good")}
+    data = _data([_activity("bad", name="Old"), _activity("good", slot="14:00 - 16:00", name="Good")])
+    reply = {"replacements": [_replacement(1, "good")]}
+    _fix(_client(reply, reply), data, by_id)
+    assert data["days"][0]["activities"][0]["place_id"] == "bad"
+
+
+def test_a_place_picked_twice_is_reported_so_the_repeat_can_be_redone():
+    by_id = {"a": _place("a"), "b": _place("b")}
+    data = _data([_activity("a")], [_activity("b"), _activity("a", slot="14:00 - 16:00")])
+    assert ip.find_failures(data, MONDAY, 2, by_id) == [(1, 1, "this place is already planned elsewhere in the trip")]
+
+
+def test_when_an_own_idea_is_repeated_it_is_the_repeat_that_is_reported():
+    by_id = {"a": _place("a"), "b": _place("b")}
+    data = _data([_activity("a")], [_activity("b"), _activity("a", slot="14:00 - 16:00")])
+    failures = ip.find_failures(data, MONDAY, 2, by_id, skip={(1, 1)})  # the later one is the traveller's own idea
+    assert failures == [(0, 0, "this place is already planned elsewhere in the trip")]
+
+
+def test_an_own_idea_that_could_not_be_looked_up_is_left_unchecked_not_flagged_as_missing():
+    a = _activity("")
+    ip.finalize(a, MONDAY, {}, own_idea=True)
+    assert (a["place_id"], a["validation_status"], a["validation_note"], a["validated_at"]) == ("", "", "", None)
+    assert a["name"] == "Claude name"
+
+
+def test_a_listed_own_idea_that_is_closed_is_kept_and_flagged_like_any_other_place():
+    a = _activity("a", slot="19:00 - 21:00")
+    ip.finalize(a, MONDAY, {"a": _place("a", name="Borough Market")}, own_idea=True)
+    assert a["name"] == "Borough Market" and a["validation_status"] == av.CLOSED_AT_TIME
+
+
+def test_listed_picks_the_traveller_asked_for_are_protected_from_being_replaced():
+    by_id = {"bm": _place("bm", name="Borough Market"), "tm": _place("tm", name="Tate Modern"),
+             "kg": _place("kg", name="Kew Gardens")}
+    data = _data([_activity("bm"), _activity("tm", slot="14:00 - 16:00")], [_activity("kg")])
+    plan = "I want to visit Borough Market and Hampstead Heath"
+    assert ip.protect_own_ideas(data, 2, by_id, plan, "London") == {(0, 0)}  # only the one asked for
+    assert ip.protect_own_ideas(data, 2, by_id, "", "London") == set()
+
+
+def test_protection_errs_towards_keeping_a_place_that_shares_a_distinctive_word_with_the_request():
+    # "Hampstead Theatre" is not "Hampstead Heath", but the traveller's rule is that their own
+    # ideas are never replaced. The cost of getting it wrong this way is a closed place that is
+    # kept and flagged instead of swapped, which is the safe direction.
+    by_id = {"ht": _place("ht", name="Hampstead Theatre")}
+    assert ip.protect_own_ideas(_data([_activity("ht")]), 1, by_id, "Hampstead Heath", "London") == {(0, 0)}
+
+
+def test_a_name_made_only_of_kind_of_place_words_is_still_found_in_the_text():
+    assert ip.mentioned_in("see Tower Bridge at sunset", "Tower Bridge", "London")
+    assert not ip.mentioned_in("see the Tower of London", "Tower Bridge", "London")
+    assert ip.mentioned_in("visit the Tower of London", "Tower of London", "London")

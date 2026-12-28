@@ -2054,6 +2054,15 @@ export default function ItineraryPage() {
                             <Info size={15} className="text-amber-500 shrink-0 mt-0.5" />
                             {activity.swap_reason}
                           </p>
+                          {/* A swapped card's place fields describe the alternate, so this
+                              only appears if the alternate was moved to a day or time it
+                              isn't open. */}
+                          {!isPastDay && placeNote(activity) && (
+                            <p className="flex items-start gap-2 text-xs text-amber-800 mt-2">
+                              <AlertTriangle size={13} className="text-amber-500 shrink-0 mt-0.5" />
+                              {placeNote(activity)}
+                            </p>
+                          )}
                         </>
                       ) : (
                         <>
@@ -2061,8 +2070,7 @@ export default function ItineraryPage() {
                           <p className="text-sm text-ink-muted">{activity.location}</p>
                           <p className="text-sm text-ink-muted">{activity.description}</p>
                           {/* Only when the place check found a problem. A confirmed place
-                              shows nothing, and a swapped card shows the alternate (checked
-                              when it was suggested) in the branch above instead. */}
+                              shows nothing. */}
                           {!isPastDay && placeNote(activity) && (
                             <p className="flex items-start gap-2 text-xs text-amber-800 mt-2">
                               <AlertTriangle size={13} className="text-amber-500 shrink-0 mt-0.5" />

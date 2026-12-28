@@ -567,13 +567,17 @@ async def generate_itinerary(trip_id: int, db: AsyncSession, user_id: int) -> di
             ),
         }
 
+    own_idea_slots: set[tuple[int, int]] = set()
     if candidates:
         # The traveller's own ideas are never replaced: look them up so they get a real
-        # address and hours, and leave them out of the redo.
-        own_idea_slots = set()
+        # address and hours, and leave them out of the redo. That covers the ones Claude
+        # couldn't list and the ones it picked from the list.
         if trip.original_plan:
             own_idea_slots = await itinerary_places.resolve_unlisted(
                 data, num_days, destination, trip.lat, trip.lng, by_id,
+            )
+            own_idea_slots |= itinerary_places.protect_own_ideas(
+                data, num_days, by_id, trip.original_plan, destination,
             )
         await itinerary_places.regenerate_failed(
             client, model=MODEL, system_prompt=system_prompt, itinerary_schema=ITINERARY_SCHEMA,
@@ -590,9 +594,9 @@ async def generate_itinerary(trip_id: int, db: AsyncSession, user_id: int) -> di
     )
     for offset, day in enumerate(data["days"][:num_days]):
         day_date = trip.start_date + timedelta(days=offset)
-        for activity in day["activities"]:
+        for index, activity in enumerate(day["activities"]):
             if candidates:
-                itinerary_places.finalize(activity, day_date, by_id)
+                itinerary_places.finalize(activity, day_date, by_id, own_idea=(offset, index) in own_idea_slots)
             weather_sensitivity = activity.pop("weather_sensitivity", [])
             db.add(Activity(
                 trip_id=trip_id, day_date=day_date,
@@ -685,8 +689,8 @@ async def update_activity(
     # Whether it is open depends on which place, which day and which time, so any of those
     # changing makes the old result stale. The user's own choices are never altered: this
     # only records a fresh result (or clears the old one when nothing can be confirmed).
-    # A swapped activity shows the alternate, which was already checked when suggested.
-    recheck = not activity.is_swapped and (
+    # A swapped activity shows the alternate, so it is the alternate that gets rechecked.
+    recheck = (
         identity_changed
         or ("day_date" in data and data["day_date"] != activity.day_date)
         or ("time_slot" in data and data["time_slot"] != activity.time_slot)
@@ -696,9 +700,15 @@ async def update_activity(
         setattr(activity, field, value)
 
     if recheck:
-        for field, value in (await place_check.check_activity(
-            activity.name, trip.destination, activity.lat, activity.lng, activity.day_date, activity.time_slot,
-        )).items():
+        checked = await place_check.check_activity(
+            activity.alternate_name if activity.is_swapped else activity.name,
+            trip.destination, activity.lat, activity.lng, activity.day_date, activity.time_slot,
+        )
+        if not identity_changed and not checked["place_id"]:
+            # Only the day or time changed, so it is the same place. Google being down (or not
+            # matching this time) shouldn't make us forget which place it is.
+            checked["place_id"] = activity.place_id
+        for field, value in checked.items():
             setattr(activity, field, value)
 
     await db.commit()
