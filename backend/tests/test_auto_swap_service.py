@@ -1098,8 +1098,11 @@ def test_auto_swap_does_not_erase_a_rejection_made_mid_run(auth_client, monkeypa
 
 def _find_alternative_that_changes_activity(monkeypatch, activity_id, **fields):
     """A Claude call during which the user edits the activity."""
-    async def _find(*args, **kwargs):
-        _change_activity_elsewhere(activity_id, **fields)
+    async def _find(activity, *args, **kwargs):
+        # The job runs over every trip in the shared DB, including ones earlier cases left behind,
+        # so only the activity under test is edited (and only once).
+        if activity.id == activity_id:
+            _change_activity_elsewhere(activity_id, **fields)
         return {"name": "British Museum", "location": "Great Russell St",
                 "lat": 51.5194, "lng": -0.1270, "type": "indoor"}
     monkeypatch.setattr("services.auto_swap_service.swap_service.find_alternative_activity", _find)
@@ -1109,6 +1112,7 @@ def _find_alternative_that_changes_activity(monkeypatch, activity_id, **fields):
     {"is_fixed": True},                                  # marked as already booked
     {"day_date": TODAY + timedelta(days=1)},              # moved to another day
     {"name": "Kew Gardens"},                              # renamed
+    {"time_slot": "19:00 - 21:00"},                       # moved to another time of day
 ])
 def test_auto_swap_skips_an_activity_the_user_edited_while_claude_was_thinking(auth_client, monkeypatch, edit):
     trip_id = _create_trip(auth_client, monkeypatch)

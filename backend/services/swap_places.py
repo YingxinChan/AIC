@@ -98,8 +98,8 @@ async def fetch_swap_candidates(
             if place.place_id in seen or _is_skipped(place.name, skip_names, trip.destination):
                 continue
             seen.add(place.place_id)
-            if av.check_hours(place, activity.day_date, activity.time_slot).status in av.FAILING_STATUSES:
-                continue
+            if av.check_hours(place, activity.day_date, activity.time_slot).status != av.VERIFIED:
+                continue  # closed, or open for only part of the slot
             picked.append(place)
             if len(picked) >= MAX_CANDIDATES:
                 return picked

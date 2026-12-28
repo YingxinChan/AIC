@@ -24,10 +24,10 @@ def _place(pid, name, closed_days=()):
     )
 
 
-def _act(pid, name="Claude's name", slot="11:00 - 13:00"):
+def _act(pid, name="Claude's name", slot="11:00 - 13:00", own_idea=False):
     return {"name": name, "type": "indoor", "time_slot": slot, "location": "Claude's address",
             "description": "Claude's description.", "lat": 1.0, "lng": 2.0,
-            "weather_sensitivity": [], "categories": [], "place_id": pid}
+            "weather_sensitivity": [], "categories": [], "place_id": pid, "own_idea": own_idea}
 
 
 def _reply(*days):
@@ -85,7 +85,7 @@ def test_claude_is_given_the_list_a_stricter_instruction_and_a_schema_requiring_
     assert "set place_id to its id exactly as listed" in kwargs["system"]
     assert "You plan London travel itineraries" in kwargs["system"]  # the original prompt is still there, first
     item = kwargs["output_config"]["format"]["schema"]["properties"]["days"]["items"]["properties"]["activities"]["items"]
-    assert "place_id" in item["required"]
+    assert "place_id" in item["required"] and "own_idea" in item["required"]
 
 
 def test_a_pick_closed_at_its_time_is_redone_and_the_replacement_is_saved(auth_client, monkeypatch):
@@ -173,7 +173,7 @@ def _fake_lookup(monkeypatch, results):
 
 def test_the_travellers_idea_that_is_not_on_the_list_is_looked_up_and_kept(auth_client, monkeypatch):
     client = _setup(monkeypatch, [_place("g1", "British Museum")],
-                    _reply([_act("g1"), _act("", name="Hampstead Heath", slot="14:00 - 16:00")], []))
+                    _reply([_act("g1"), _act("", name="Hampstead Heath", slot="14:00 - 16:00", own_idea=True)], []))
     _fake_lookup(monkeypatch, [_place("heath", "Hampstead Heath")])
 
     trip_id, _ = _generate(auth_client, original_plan="a walk on Hampstead Heath")
@@ -182,12 +182,12 @@ def test_the_travellers_idea_that_is_not_on_the_list_is_looked_up_and_kept(auth_
     assert (saved.place_id, saved.validation_status, saved.location) == ("heath", "verified", "Hampstead Heath, London")
     assert (saved.lat, saved.lng) == (51.52, -0.13)
     assert client.messages.create.await_count == 1
-    assert "own ideas must always be included" in client.messages.create.call_args.kwargs["system"]
+    assert "must always be included" in client.messages.create.call_args.kwargs["system"]
 
 
 def test_the_travellers_idea_is_kept_and_flagged_not_replaced_when_it_is_closed(auth_client, monkeypatch):
     client = _setup(monkeypatch, [_place("g1", "British Museum")],
-                    _reply([_act("", name="Hampstead Heath", slot="11:00 - 13:00")], []))
+                    _reply([_act("", name="Hampstead Heath", slot="11:00 - 13:00", own_idea=True)], []))
     _fake_lookup(monkeypatch, [_place("heath", "Hampstead Heath", closed_days=(6,))])  # closed Saturdays
 
     trip_id, body = _generate(auth_client, original_plan="a walk on Hampstead Heath")
@@ -199,7 +199,7 @@ def test_the_travellers_idea_is_kept_and_flagged_not_replaced_when_it_is_closed(
 
 def test_the_travellers_idea_that_google_cannot_find_is_still_in_the_itinerary_and_left_unchecked(auth_client, monkeypatch):
     client = _setup(monkeypatch, [_place("g1", "British Museum")],
-                    _reply([_act("", name="My Aunt's Allotment")], []))
+                    _reply([_act("", name="My Aunt's Allotment", own_idea=True)], []))
     _fake_lookup(monkeypatch, [])
 
     trip_id, _ = _generate(auth_client, original_plan="visit my aunt's allotment")
@@ -217,5 +217,33 @@ def test_an_empty_place_id_is_not_allowed_when_the_traveller_gave_no_ideas(auth_
     trip_id, _ = _generate(auth_client)  # no original_plan
 
     assert client.messages.create.await_count == 2  # treated as a failure and redone
-    assert "own ideas must always" not in client.messages.create.call_args_list[0].kwargs["system"]
+    assert "must always be included" not in client.messages.create.call_args_list[0].kwargs["system"]
     assert _get_activity_by_name(trip_id, "Open Gallery").place_id == "good"
+
+
+def test_a_venue_claude_invented_is_not_taken_for_the_travellers_idea_just_because_there_are_ideas(auth_client, monkeypatch):
+    client = _setup(monkeypatch, [_place("good", "Open Gallery")],
+                    _reply([_act("", name="Invented Cafe")], []), _fix_reply(_replacement(1, "good")))
+    _fake_lookup(monkeypatch, [])
+
+    trip_id, _ = _generate(auth_client, original_plan="a walk on Hampstead Heath")  # has ideas text, but Claude didn't flag this one
+
+    assert client.messages.create.await_count == 2  # redone like any unlisted pick
+    assert _get_activity_by_name(trip_id, "Open Gallery").place_id == "good"
+
+
+def test_a_pick_flagged_as_an_idea_that_the_text_never_mentions_is_not_protected(auth_client, monkeypatch):
+    client = _setup(monkeypatch, [_place("closed", "Closed Place", closed_days=(6,)), _place("good", "Open Gallery")],
+                    _reply([_act("closed", own_idea=True)], []), _fix_reply(_replacement(1, "good")))
+
+    trip_id, _ = _generate(auth_client, original_plan="I love street food")
+
+    assert client.messages.create.await_count == 2  # the closed one was redone: the flag wasn't believed
+    assert _get_activity_by_name(trip_id, "Open Gallery").place_id == "good"
+
+
+def test_the_flag_is_never_saved_as_a_column(auth_client, monkeypatch):
+    _setup(monkeypatch, [_place("g1", "British Museum")], _reply([_act("g1", own_idea=True)], []))
+    trip_id, body = _generate(auth_client, original_plan="visit the British Museum")
+    assert _get_activity_by_name(trip_id, "British Museum").validation_status == "verified"
+    assert all("own_idea" not in a for d in body["days"] for a in d["activities"])

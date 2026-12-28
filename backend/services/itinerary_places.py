@@ -22,7 +22,7 @@ from services.places_service import Place, PlacesUnavailable
 logger = logging.getLogger(__name__)
 
 MAX_FIX_ROUNDS = 2
-MIN_CANDIDATES_PER_DAY = 3  # fewer than this and Claude would have to repeat places
+MIN_CANDIDATES_PER_DAY = 4  # the prompt asks for 3-4 a day; fewer places than that and Claude would have to repeat them
 COLUMN_LIMIT = 255
 
 SYSTEM_SUFFIX = (
@@ -31,14 +31,17 @@ SYSTEM_SUFFIX = (
     "place or an id. Use each place's opening hours to choose a day and time slot when it is "
     "open, and don't use the same place twice in this trip. Wherever these instructions ask "
     "you to use your own knowledge of an activity's location, use the listed place's name, "
-    "address and coordinates instead."
+    "address and coordinates instead. Set own_idea to true only for an activity the traveler "
+    "explicitly asked for in their own ideas (never for something merely related to what they "
+    "wrote, and never for something they said to avoid); set it to false for everything else."
 )
 
 # Added only when the traveller wrote their own ideas for the trip: those always get in.
 OWN_IDEAS_EXCEPTION = (
     " The one exception: anything the traveler asked for in their own ideas must always be "
-    "included, even if it isn't in the list. For those, set place_id to an empty string and "
-    "give the place's real name as the activity name."
+    "included, even if it isn't in the list. For those, set own_idea to true, set place_id to an "
+    "empty string and give the place's real name as the activity name. Every other activity "
+    "must use a listed place_id."
 )
 MAX_LOOKUPS = 6  # Google searches spent on looking up the traveller's own ideas
 
@@ -53,11 +56,13 @@ _REPLACEMENT_FIELDS = ("type", "description", "weather_sensitivity", "categories
 
 
 def with_place_id(schema: dict) -> dict:
-    """A copy of the itinerary schema in which every activity also carries a place_id."""
+    """A copy of the itinerary schema in which every activity also carries a place_id and an
+    own_idea flag (true only for something the traveller explicitly asked for)."""
     out = copy.deepcopy(schema)
     item = out["properties"]["days"]["items"]["properties"]["activities"]["items"]
     item["properties"]["place_id"] = {"type": "string"}
-    item["required"] = [*item["required"], "place_id"]
+    item["properties"]["own_idea"] = {"type": "boolean"}
+    item["required"] = [*item["required"], "place_id", "own_idea"]
     return out
 
 
@@ -196,6 +201,30 @@ _GENERIC = frozenset({
 })
 
 
+# The kind of place a word names, so "Victoria Park" and "Victoria Station" (different kinds)
+# are told apart while "Museo del Prado" and "Prado Museum" (the same kind) are not.
+_KIND = {
+    "park": "park", "parks": "park", "parc": "park", "parque": "park",
+    "garden": "garden", "gardens": "garden", "jardin": "garden",
+    "museum": "museum", "museums": "museum", "museo": "museum", "musee": "museum",
+    "gallery": "gallery", "galleries": "gallery",
+    "market": "market", "markets": "market", "mercado": "market", "marche": "market",
+    "church": "church", "cathedral": "cathedral", "catedral": "cathedral", "basilica": "basilica", "abbey": "abbey",
+    "castle": "castle", "chateau": "castle", "tower": "tower", "torre": "tower", "bridge": "bridge",
+    "square": "square", "plaza": "square", "piazza": "square",
+    "palace": "palace", "palacio": "palace", "palais": "palace",
+    "hall": "hall", "house": "house", "hotel": "hotel", "restaurant": "restaurant", "cafe": "cafe",
+    "bar": "bar", "pub": "pub", "street": "street", "road": "street", "avenue": "street",
+    "theatre": "theatre", "theater": "theatre", "centre": "centre", "center": "centre",
+    "beach": "beach", "playa": "beach", "lake": "lake", "river": "river", "zoo": "zoo",
+    "station": "station", "stadium": "stadium", "opera": "opera", "place": "place",
+}
+
+
+def _kinds(tokens: frozenset[str]) -> frozenset[str]:
+    return frozenset(_KIND[w] for w in tokens if w in _KIND)
+
+
 def _tokens(text: str) -> frozenset[str]:
     """Lower-case words without accents or punctuation: "Basílica de la Sagrada Família"
     becomes {basilica, sagrada, familia}."""
@@ -217,6 +246,9 @@ def same_place(wanted: str, found: str, destination: str = "") -> bool:
         return False
     if a == b:
         return True
+    kinds_a, kinds_b = _kinds(a), _kinds(b)
+    if kinds_a and kinds_b and kinds_a != kinds_b:
+        return False  # "Victoria Park" is not "Victoria Station", "Kew Gardens" is not "Kew Palace"
     generic = _GENERIC | _tokens(destination)
     distinctive_a, distinctive_b = a - generic, b - generic
     if not distinctive_a or not distinctive_b:
@@ -236,58 +268,88 @@ def mentioned_in(text: str, name: str, destination: str = "") -> bool:
     return bool(needed) and needed <= _tokens(text)
 
 
-def protect_own_ideas(
+def _shares_a_word(text: str, name: str, destination: str = "") -> bool:
+    """Does the free-text name share a distinctive word with what the traveller wrote?"""
+    words = (_tokens(name) - _GENERIC - _tokens(destination)) or _tokens(name)
+    return bool(words & _tokens(text))
+
+
+def own_idea_positions(
     data: dict, num_days: int, by_id: dict[str, Place], own_ideas: str, destination: str,
 ) -> set[tuple[int, int]]:
-    """Positions of listed picks that are things the traveller asked for in their own ideas.
-    Like unlisted ones they are never redone or replaced, only checked and flagged."""
+    """Positions of the activities that are things the traveller asked for in their own ideas.
+    Claude says which ones (own_idea), and the code only believes it when the traveller's text
+    really mentions the place, so "British food" doesn't protect the British Museum and a venue
+    Claude invented isn't taken for the traveller's. These are never redone or replaced, only
+    checked and flagged."""
     positions: set[tuple[int, int]] = set()
     if not own_ideas:
         return positions
     for d, day in enumerate(data["days"][:num_days]):
         for a, activity in enumerate(day["activities"]):
+            if activity.get("own_idea") is not True:
+                continue
             place = by_id.get(activity.get("place_id", ""))
-            if place and mentioned_in(own_ideas, place.name, destination):
+            if place:
+                plausible = mentioned_in(own_ideas, place.name, destination)
+            else:
+                plausible = _shares_a_word(own_ideas, activity.get("name", ""), destination)
+            if plausible:
                 positions.add((d, a))
     return positions
 
 
-def best_match(wanted: str, places: list[Place], destination: str = "") -> Place | None:
+def _km(a: tuple[float, float], b: tuple[float, float]) -> float:
+    """Distance in km between two (lat, lng) points."""
+    from math import asin, cos, radians, sin, sqrt
+    (lat1, lng1), (lat2, lng2) = a, b
+    h = sin(radians(lat2 - lat1) / 2) ** 2 + cos(radians(lat1)) * cos(radians(lat2)) * sin(radians(lng2 - lng1) / 2) ** 2
+    return 12742 * asin(sqrt(h))
+
+
+def best_match(
+    wanted: str, places: list[Place], destination: str = "", near: tuple[float, float] | None = None,
+) -> Place | None:
     """The result that is the place the traveller named: an exact name if there is one,
-    otherwise the first that matches loosely."""
+    otherwise the first that matches loosely. Several branches of a chain match the same name,
+    so with `near` the one closest to that point wins."""
     matches = [p for p in places if same_place(wanted, p.name, destination)]
     exact = [p for p in matches if _tokens(wanted) == _tokens(p.name)]
-    return (exact or matches or [None])[0]
+    pool = exact or matches
+    if not pool:
+        return None
+    if near and len(pool) > 1:
+        pool = sorted(pool, key=lambda p: _km(near, (p.lat, p.lng)))
+    return pool[0]
 
 
 async def resolve_unlisted(
     data: dict, num_days: int, destination: str, lat: float, lng: float, by_id: dict[str, Place],
-) -> set[tuple[int, int]]:
-    """Look up the picks that have no listed place id (the traveller's own ideas) on Google, so
-    they get a real address, pin and opening hours. Returns every such position, found or not:
-    these are never redone or replaced, only checked and flagged."""
-    positions: set[tuple[int, int]] = set()
+    positions: set[tuple[int, int]],
+) -> None:
+    """Look up the traveller's own ideas that have no listed place id on Google, so they get a
+    real address, pin and opening hours. Only `positions` (see own_idea_positions) are looked
+    at; they are never redone or replaced, only checked and flagged."""
     lookups = 0
-    for d, day in enumerate(data["days"][:num_days]):
-        for a, activity in enumerate(day["activities"]):
-            if activity.get("place_id"):
-                continue
-            positions.add((d, a))
-            if lookups >= MAX_LOOKUPS or not activity.get("name"):
-                continue
-            lookups += 1
-            try:
-                found = await places_service.search_text(
-                    f'{activity["name"]} {destination}', lat=lat, lng=lng, radius_m=25000, limit=3,
-                )
-            except PlacesUnavailable as exc:
-                logger.warning("looking up the traveller's idea failed: %s", exc)
-                continue
-            match = best_match(activity["name"], found, destination)
-            if match:
-                by_id[match.place_id] = match
-                activity["place_id"] = match.place_id
-    return positions
+    near = (lat, lng) if (lat or lng) else None
+    for d, a in sorted(positions):
+        if d >= num_days:
+            continue
+        activity = data["days"][d]["activities"][a]
+        if activity.get("place_id") or lookups >= MAX_LOOKUPS or not activity.get("name"):
+            continue
+        lookups += 1
+        try:
+            found = await places_service.search_text(
+                f'{activity["name"]} {destination}', lat=lat, lng=lng, radius_m=25000, limit=3,
+            )
+        except PlacesUnavailable as exc:
+            logger.warning("looking up the traveller's idea failed: %s", exc)
+            continue
+        match = best_match(activity["name"], found, destination, near)
+        if match:
+            by_id[match.place_id] = match
+            activity["place_id"] = match.place_id
 
 
 def _fix_prompt(data: dict, failures: list[tuple[int, int, str]], candidates_text: str, own_ideas: str = "") -> str:
@@ -379,6 +441,7 @@ def finalize(activity: dict, day: date, by_id: dict[str, Place], own_idea: bool 
     description of it and is flagged as not found. The traveller's own idea that we couldn't
     match (the lookup was skipped, Google failed, or it isn't a place) is left unchecked and
     silent instead: failing to look something up isn't a finding about it."""
+    activity.pop("own_idea", None)  # Claude's flag, not a column
     place = by_id.get(activity.pop("place_id", ""))
     now = datetime.utcnow()
     if place is None and own_idea:

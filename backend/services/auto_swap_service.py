@@ -383,6 +383,7 @@ async def run_auto_swap(db: AsyncSession) -> dict:
                     original_name = activity.name
                     original_location = activity.location
                     original_day = activity.day_date
+                    original_slot = activity.time_slot
 
                     print(f"[auto_swap] trip {trip.id} activity {activity.id}: asking Claude for an alternative...", flush=True)
                     if preferences is None:
@@ -397,6 +398,7 @@ async def run_auto_swap(db: AsyncSession) -> dict:
                     if (
                         activity.swap_status != "" or activity.is_swapped
                         or activity.is_fixed or activity.day_date != original_day
+                        or activity.time_slot != original_slot
                         or activity.name != original_name or activity.location != original_location
                     ):
                         # Responded to, booked (fixed), moved, or renamed while

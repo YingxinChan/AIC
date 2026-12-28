@@ -36,7 +36,7 @@ async def check_activity(
     except PlacesUnavailable as exc:
         logger.warning("checking a user-added place failed: %s", exc)
         return unchecked()
-    place = best_match(name, found, destination)
+    place = best_match(name, found, destination, near=(lat, lng))  # nearest branch if it is a chain
     if place is None:
         return unchecked()
     result = av.check_hours(place, day, time_slot)

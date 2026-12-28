@@ -647,5 +647,8 @@ class _FakeDb:
     async def commit(self):
         pass
 
+    async def get(self, *a, **k):
+        return None  # revert looks the trip up to recheck the original; none here, and Google is off
+
     async def execute(self, *a, **k):
         raise AssertionError("no query expected")

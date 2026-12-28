@@ -11,7 +11,7 @@ from core.config import settings
 from models.activity import Activity
 from models.trip import Trip
 from schemas.itinerary import CreateActivityRequest, UpdateActivityRequest
-from services import geocoding_service, itinerary_places, place_check, swap_history, swap_service
+from services import activity_validation, geocoding_service, itinerary_places, place_check, swap_history, swap_service
 from services.personalisation_constants import CATEGORY_SCHEMA, activity_categories
 from services.personalisation_prompt import build_preference_prompt
 from services.personalisation_service import resolve_trip_preferences
@@ -573,11 +573,11 @@ async def generate_itinerary(trip_id: int, db: AsyncSession, user_id: int) -> di
         # address and hours, and leave them out of the redo. That covers the ones Claude
         # couldn't list and the ones it picked from the list.
         if trip.original_plan:
-            own_idea_slots = await itinerary_places.resolve_unlisted(
-                data, num_days, destination, trip.lat, trip.lng, by_id,
-            )
-            own_idea_slots |= itinerary_places.protect_own_ideas(
+            own_idea_slots = itinerary_places.own_idea_positions(
                 data, num_days, by_id, trip.original_plan, destination,
+            )
+            await itinerary_places.resolve_unlisted(
+                data, num_days, destination, trip.lat, trip.lng, by_id, own_idea_slots,
             )
         await itinerary_places.regenerate_failed(
             client, model=MODEL, system_prompt=system_prompt, itinerary_schema=ITINERARY_SCHEMA,
@@ -848,7 +848,7 @@ def _require_actionable(activity: Activity) -> None:
 async def reopen_swap_for_user(trip_id: int, activity_id: int, db: AsyncSession, user_id: int) -> dict:
     """"Suggest again" on a rejected suggestion: back to pending with the same
     alternative (no Claude call). Already pending is a no-op."""
-    await _get_owned_trip(db, trip_id, user_id)
+    trip = await _get_owned_trip(db, trip_id, user_id)
     activity = await _get_owned_activity(db, trip_id, activity_id, lock=True)
 
     if activity.swap_status == "pending":
@@ -861,6 +861,22 @@ async def reopen_swap_for_user(trip_id: int, activity_id: int, db: AsyncSession,
         )
         raise HTTPException(status_code=409, detail=detail)
     _require_actionable(activity)
+
+    # The suggestion was chosen for the time the activity had then. If it has been moved since,
+    # make sure the venue is still open for the new slot before it can be accepted blindly.
+    if activity.alternate_name:
+        checked = await place_check.check_activity(
+            activity.alternate_name, trip.destination, activity.alternate_lat or activity.lat,
+            activity.alternate_lng or activity.lng, activity.day_date, activity.time_slot,
+        )
+        if checked["validation_status"] in (*activity_validation.FAILING_STATUSES, "partly_open"):
+            await swap_service.withdraw_suggestion(db, activity, "discarded")
+            await db.commit()
+            raise HTTPException(
+                status_code=409,
+                detail="That place isn't open at this time, so the suggestion was removed. "
+                       "A new one will come with the next weather check.",
+            )
 
     await swap_service.reopen_swap(db, activity)
     return await get_itinerary(trip_id, db, user_id)

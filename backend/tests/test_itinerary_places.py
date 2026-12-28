@@ -32,10 +32,10 @@ def _place(pid, name=None, days=(1, 2, 3, 4, 5, 6, 0), status="OPERATIONAL", hou
     )
 
 
-def _activity(pid, slot="11:00 - 13:00", name="Claude name"):
+def _activity(pid, slot="11:00 - 13:00", name="Claude name", own_idea=False):
     return {"name": name, "type": "indoor", "time_slot": slot, "location": "Claude's address",
             "description": "d", "lat": 0.0, "lng": 0.0, "weather_sensitivity": [], "categories": [],
-            "place_id": pid}
+            "place_id": pid, "own_idea": own_idea}
 
 
 def _data(*activities_per_day):
@@ -48,6 +48,7 @@ def test_with_place_id_adds_a_required_field_without_touching_the_original():
     out = ip.with_place_id(ITINERARY_SCHEMA)
     item = out["properties"]["days"]["items"]["properties"]["activities"]["items"]
     assert item["properties"]["place_id"] == {"type": "string"} and "place_id" in item["required"]
+    assert item["properties"]["own_idea"] == {"type": "boolean"} and "own_idea" in item["required"]
     original = ITINERARY_SCHEMA["properties"]["days"]["items"]["properties"]["activities"]["items"]
     assert "place_id" not in original["properties"] and "place_id" not in original["required"]
 
@@ -264,8 +265,8 @@ def _fake_candidates(monkeypatch, result):
 
 
 def test_fetch_returns_candidates_when_there_are_enough(monkeypatch, google_on):
-    _fake_candidates(monkeypatch, [_place(f"p{i}") for i in range(6)])
-    assert len(asyncio.run(ip.fetch_candidates("London", 51.5, -0.1, 2))) == 6
+    _fake_candidates(monkeypatch, [_place(f"p{i}") for i in range(8)])
+    assert len(asyncio.run(ip.fetch_candidates("London", 51.5, -0.1, 2))) == 8
 
 
 def test_fetch_returns_nothing_without_a_key_or_a_trip_location(monkeypatch):
@@ -285,8 +286,9 @@ def test_fetch_returns_nothing_when_google_fails_or_gives_too_few(monkeypatch, g
 # --- the traveller's own ideas --------------------------------------------
 
 def test_the_own_ideas_exception_is_added_only_when_the_traveller_wrote_ideas():
-    assert "own ideas" not in ip.system_suffix(False)
-    assert 'set place_id to an empty string' in ip.system_suffix(True)
+    assert "must always be included" not in ip.system_suffix(False)  # the exception only when they wrote ideas
+    assert 'set own_idea to true, set place_id to an empty string' in ip.system_suffix(True)
+    assert 'own_idea to true only for an activity the traveler explicitly asked for' in ip.system_suffix(False)
     assert ip.system_suffix(True).startswith(ip.SYSTEM_SUFFIX)
 
 
@@ -298,8 +300,14 @@ def test_the_own_ideas_exception_is_added_only_when_the_traveller_wrote_ideas():
     ("Louvre", "Musée du Louvre", True),
     ("Park Güell", "Park Güell", True),
     ("Hampstead Heath", "Hampstead Heath Ponds", True),
-    ("Borough Market", "Borough Market Cafe", True),
+    ("Prado Museum", "Museo del Prado", True),                   # same kind of place, other language
     # different places that only share a word
+    ("Borough Market", "Borough Market Cafe", False),            # a cafe inside the market, not the market
+    ("Victoria Park", "Victoria Station", False),                # different kinds of place
+    ("Kensington Gardens", "Kensington Palace", False),
+    ("Kew Gardens", "Kew Palace", False),
+    ("Regent's Park", "Regent's Park Zoo", False),
+    ("Westminster Abbey", "Westminster Cathedral", False),
     ("Heath", "Hampstead Heath", False),
     ("Hampstead Heath", "Hampstead Theatre", False),
     ("Camden Market", "Camden Arts Centre", False),
@@ -375,42 +383,61 @@ def _search(monkeypatch, results, calls=None):
     monkeypatch.setattr(places_service, "search_text", fake)
 
 
-def _resolve(data, by_id, num_days=1):
-    return asyncio.run(ip.resolve_unlisted(data, num_days, "London", 51.5, -0.1, by_id))
+def _resolve(data, by_id, positions, num_days=1):
+    asyncio.run(ip.resolve_unlisted(data, num_days, "London", 51.5, -0.1, by_id, positions))
 
 
-def test_an_unlisted_pick_is_looked_up_and_given_the_real_place(monkeypatch):
+def test_an_unlisted_own_idea_is_looked_up_and_given_the_real_place(monkeypatch):
     found = _place("heath", name="Hampstead Heath")
     calls = []
     _search(monkeypatch, [_place("other", name="Somewhere Else"), found], calls)
-    data = _data([_activity("", name="Hampstead Heath"), _activity("listed")])
+    data = _data([_activity("", name="Hampstead Heath", own_idea=True), _activity("listed")])
     by_id = {"listed": _place("listed")}
 
-    protected = _resolve(data, by_id)
+    _resolve(data, by_id, {(0, 0)})
 
     assert data["days"][0]["activities"][0]["place_id"] == "heath" and by_id["heath"] is found
-    assert protected == {(0, 0)}  # only the unlisted one is protected
     assert calls == ["Hampstead Heath London"]  # the listed pick cost no search
 
 
-def test_an_unlisted_pick_with_no_good_match_is_left_alone_but_still_protected(monkeypatch):
+def test_only_the_positions_given_are_looked_up(monkeypatch):
+    calls = []
+    _search(monkeypatch, [_place("x", name="Invented Venue")], calls)
+    data = _data([_activity("", name="Invented Venue")])  # unlisted but not the traveller's idea
+    _resolve(data, {}, set())
+    assert calls == [] and data["days"][0]["activities"][0]["place_id"] == ""
+
+
+def test_an_own_idea_with_no_good_match_is_left_alone(monkeypatch):
     _search(monkeypatch, [_place("x", name="Totally Unrelated")])
-    data = _data([_activity("", name="Hampstead Heath")])
-    assert _resolve(data, {}) == {(0, 0)} and data["days"][0]["activities"][0]["place_id"] == ""
+    data = _data([_activity("", name="Hampstead Heath", own_idea=True)])
+    _resolve(data, {}, {(0, 0)})
+    assert data["days"][0]["activities"][0]["place_id"] == ""
 
 
 def test_a_failing_lookup_is_survived(monkeypatch):
     _search(monkeypatch, PlacesUnavailable("down"))
-    data = _data([_activity("", name="Hampstead Heath")])
-    assert _resolve(data, {}) == {(0, 0)} and data["days"][0]["activities"][0]["place_id"] == ""
+    data = _data([_activity("", name="Hampstead Heath", own_idea=True)])
+    _resolve(data, {}, {(0, 0)})
+    assert data["days"][0]["activities"][0]["place_id"] == ""
 
 
 def test_lookups_are_capped(monkeypatch):
     calls = []
     _search(monkeypatch, [], calls)
-    data = _data([_activity("", name=f"Idea {i}") for i in range(ip.MAX_LOOKUPS + 4)])
-    protected = _resolve(data, {})
-    assert len(calls) == ip.MAX_LOOKUPS and len(protected) == ip.MAX_LOOKUPS + 4
+    count = ip.MAX_LOOKUPS + 4
+    data = _data([_activity("", name=f"Idea {i}", own_idea=True) for i in range(count)])
+    _resolve(data, {}, {(0, i) for i in range(count)})
+    assert len(calls) == ip.MAX_LOOKUPS
+
+
+def test_a_lookup_prefers_the_branch_nearest_the_trip_centre(monkeypatch):
+    far = Place(place_id="far", name="Starbucks", address="a", lat=51.9, lng=0.5, periods=None)
+    near = Place(place_id="near", name="Starbucks", address="a", lat=51.51, lng=-0.1, periods=None)
+    _search(monkeypatch, [far, near])
+    data = _data([_activity("", name="Starbucks", own_idea=True)])
+    _resolve(data, {}, {(0, 0)})
+    assert data["days"][0]["activities"][0]["place_id"] == "near"
 
 
 def test_the_fix_request_tells_claude_to_keep_the_travellers_own_ideas():
@@ -470,21 +497,56 @@ def test_a_listed_own_idea_that_is_closed_is_kept_and_flagged_like_any_other_pla
     assert a["name"] == "Borough Market" and a["validation_status"] == av.CLOSED_AT_TIME
 
 
-def test_listed_picks_the_traveller_asked_for_are_protected_from_being_replaced():
-    by_id = {"bm": _place("bm", name="Borough Market"), "tm": _place("tm", name="Tate Modern"),
-             "kg": _place("kg", name="Kew Gardens")}
-    data = _data([_activity("bm"), _activity("tm", slot="14:00 - 16:00")], [_activity("kg")])
+def test_picks_claude_flags_as_the_travellers_own_ideas_are_protected_when_the_text_mentions_them():
+    by_id = {"bm": _place("bm", name="Borough Market"), "tm": _place("tm", name="Tate Modern")}
+    data = _data([_activity("bm", own_idea=True), _activity("tm", slot="14:00 - 16:00")])
     plan = "I want to visit Borough Market and Hampstead Heath"
-    assert ip.protect_own_ideas(data, 2, by_id, plan, "London") == {(0, 0)}  # only the one asked for
-    assert ip.protect_own_ideas(data, 2, by_id, "", "London") == set()
+    assert ip.own_idea_positions(data, 1, by_id, plan, "London") == {(0, 0)}  # only the flagged one
+    assert ip.own_idea_positions(data, 1, by_id, "", "London") == set()
+
+
+def test_text_alone_never_protects_a_place_claude_did_not_flag():
+    by_id = {"bm": _place("bm", name="The British Museum"), "tm": _place("tm", name="Tate Modern")}
+    data = _data([_activity("bm"), _activity("tm", slot="14:00 - 16:00")])  # neither is flagged
+    assert ip.own_idea_positions(data, 1, by_id, "I want to try British food", "London") == set()
+    assert ip.own_idea_positions(data, 1, by_id, "no Tate Modern please", "London") == set()
+
+
+def test_a_flag_is_not_believed_when_the_text_does_not_mention_the_place():
+    by_id = {"bm": _place("bm", name="The British Museum")}
+    data = _data([_activity("bm", own_idea=True)])
+    assert ip.own_idea_positions(data, 1, by_id, "I love street food and markets", "London") == set()
+
+
+def test_an_unlisted_pick_is_an_own_idea_only_when_flagged_and_related_to_the_text():
+    data = _data([
+        _activity("", name="Aunt Mary's Allotment", own_idea=True),   # flagged, and in the text
+        _activity("", name="Invented Venue", own_idea=True),           # flagged, but nothing like it was asked for
+        _activity("", name="Another Invented Venue"),                  # not flagged
+    ])
+    plan = "visit my Aunt Mary's allotment"
+    assert ip.own_idea_positions(data, 1, {}, plan, "London") == {(0, 0)}
+
+
+def test_best_match_prefers_the_branch_nearest_a_point():
+    far = Place(place_id="far", name="Pret A Manger", address="a", lat=51.9, lng=0.5, periods=None)
+    near = Place(place_id="near", name="Pret A Manger", address="a", lat=51.51, lng=-0.1, periods=None)
+    assert ip.best_match("Pret A Manger", [far, near], "London", near=(51.5, -0.1)) is near
+    assert ip.best_match("Pret A Manger", [far, near], "London") is far  # no point given: first result
+
+
+def test_finalize_drops_claudes_own_idea_flag_so_it_is_not_saved():
+    a = _activity("a", own_idea=True)
+    ip.finalize(a, MONDAY, {"a": _place("a")})
+    assert "own_idea" not in a and "place_id" in a
 
 
 def test_protection_errs_towards_keeping_a_place_that_shares_a_distinctive_word_with_the_request():
-    # "Hampstead Theatre" is not "Hampstead Heath", but the traveller's rule is that their own
-    # ideas are never replaced. The cost of getting it wrong this way is a closed place that is
-    # kept and flagged instead of swapped, which is the safe direction.
+    # "Hampstead Theatre" is not "Hampstead Heath", but when Claude flags it and the traveller's
+    # text mentions Hampstead, it is kept and flagged rather than replaced, which is the safe direction.
     by_id = {"ht": _place("ht", name="Hampstead Theatre")}
-    assert ip.protect_own_ideas(_data([_activity("ht")]), 1, by_id, "Hampstead Heath", "London") == {(0, 0)}
+    data = _data([_activity("ht", own_idea=True)])
+    assert ip.own_idea_positions(data, 1, by_id, "Hampstead Heath", "London") == {(0, 0)}
 
 
 def test_a_name_made_only_of_kind_of_place_words_is_still_found_in_the_text():

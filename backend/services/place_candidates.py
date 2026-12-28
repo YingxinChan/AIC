@@ -22,7 +22,7 @@ SEARCHES: tuple[tuple[str, str], ...] = (
     ("evening", "evening entertainment and nightlife in {city}"),
 )
 SEARCH_RADIUS_METERS = 15000
-MAX_CANDIDATES = 60
+MAX_CANDIDATES = 100  # 5 searches x 20 results; the prompt asks for 3-4 activities a day
 OVERALL_TIMEOUT_SECONDS = 12
 
 

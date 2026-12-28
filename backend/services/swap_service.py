@@ -11,7 +11,7 @@ from schemas.personalisation import Preferences
 from services.personalisation_constants import CATEGORY_SCHEMA, activity_categories
 from services.personalisation_prompt import build_preference_prompt
 
-from services import swap_history, swap_places
+from services import place_check, swap_history, swap_places
 
 MODEL = "claude-haiku-4-5"
 
@@ -323,11 +323,6 @@ async def revert_activity(
     activity.alternate_name = ""
     activity.alternate_location = ""
     activity.alternate_place_id = ""
-    # The stored place check described the alternate; the original isn't rechecked here.
-    activity.place_id = ""
-    activity.validation_status = ""
-    activity.validation_note = ""
-    activity.validated_at = None
     activity.swap_reason = ""
     activity.swap_score_trace = None
     activity.reverted_at = datetime.utcnow()
@@ -340,6 +335,15 @@ async def revert_activity(
         activity.lng = activity.original_lng
     activity.original_lat = None
     activity.original_lng = None
+    # The stored place check described the alternate. The original is the plan again, so check
+    # it afresh (this is what brings back a "closed" warning it had before the swap).
+    trip = await db.get(Trip, activity.trip_id)
+    checked = await place_check.check_activity(
+        activity.name, trip.destination if trip else "", activity.lat, activity.lng,
+        activity.day_date, activity.time_slot,
+    )
+    for field, value in checked.items():
+        setattr(activity, field, value)
     # Only outdoor activities are ever swap-eligible (see
     # auto_swap_service.run_auto_swap's Activity.type == "outdoor" filter),
     # so the pre-swap type is always known without needing its own backup.

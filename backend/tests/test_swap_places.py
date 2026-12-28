@@ -184,3 +184,17 @@ def test_a_different_place_that_only_shares_a_word_with_the_original_is_still_of
     ]})
     got = _fetch(_activity(name="Hyde Park", place_id=""))
     assert "Regent's Park" in [p.name for p in got]
+
+
+def test_a_place_open_for_only_part_of_the_slot_is_not_offered(monkeypatch):
+    # The activity runs 11:00 - 13:00; this museum closes at 12:00 every day.
+    names = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+    early = Place(
+        place_id="early", name="Early Closer", address="a", lat=51.5, lng=-0.1, types=("museum",),
+        business_status="OPERATIONAL",
+        periods=tuple({"open": {"day": d, "hour": 9, "minute": 0}, "close": {"day": d, "hour": 12, "minute": 0}} for d in range(7)),
+        weekday_text=tuple(f"{n}: 9:00 AM – 12:00 PM" for n in (names[1:] + names[:1])),
+    )
+    _search(monkeypatch, {"museums": [early, _place("m2"), _place("m3")], "attractions": [_place("a1")], "parks": []})
+    ids = [p.place_id for p in _fetch()]
+    assert "early" not in ids and ids == ["a1", "m2", "m3"]

@@ -227,4 +227,52 @@ def test_reverting_a_swap_clears_place_fields_that_described_the_alternate(auth_
 
     row = _get_activity_row(activity_id)
     assert (row.place_id, row.validation_status, row.validation_note, row.validated_at) == ("", "", "", None)
+    assert row.is_swapped is False  # no Google key in this test, so the original is simply left unchecked
+
+
+def test_reverting_a_swap_checks_the_original_again_so_its_closed_warning_comes_back(auth_client, monkeypatch):
+    # The original plan was a user-typed place that Google says is closed on this day.
+    _google(monkeypatch, [_place("hydepark", "Hyde Park Walk", closed_days=tuple(range(7)))])
+    trip_id = _swap_trip(auth_client)
+    activity_id = _seed_swap_activity(trip_id, swap_status="accepted", alternate_place_id="britishmuseum", place_id="britishmuseum")
+
+    async def revert():
+        async with _TestSessionLocal() as db:
+            activity = await db.get(Activity, activity_id)
+            await swap_service.revert_activity(db, activity, "Weather cleared")
+
+    asyncio.run(revert())
+
+    row = _get_activity_row(activity_id)
     assert row.is_swapped is False
+    assert (row.place_id, row.validation_status) == ("hydepark", "closed_that_day")
+
+
+def test_suggest_again_is_refused_and_the_suggestion_dropped_when_the_venue_is_closed_at_the_new_time(auth_client, monkeypatch):
+    # Rejected for the morning, moved to the evening, then "Suggest again": the museum has shut by then.
+    _google(monkeypatch, [_place("britishmuseum", "British Museum")])
+    trip_id = _swap_trip(auth_client)
+    activity_id = _seed_swap_activity(trip_id, swap_status="rejected", time_slot="19:00 - 21:00")
+
+    response = auth_client.post(_swap_url(trip_id, activity_id, "reopen"))
+
+    assert response.status_code == 409 and "isn't open" in response.json()["detail"]
+    row = _get_activity_row(activity_id)
+    assert (row.swap_status, row.alternate_name) == ("", "")  # the stale suggestion is gone
+
+
+def test_suggest_again_still_works_when_the_venue_is_open_at_the_current_time(auth_client, monkeypatch):
+    _google(monkeypatch, [_place("britishmuseum", "British Museum")])
+    trip_id = _swap_trip(auth_client)
+    activity_id = _seed_swap_activity(trip_id, swap_status="rejected")
+
+    assert auth_client.post(_swap_url(trip_id, activity_id, "reopen")).status_code == 200
+    assert _get_activity_row(activity_id).swap_status == "pending"
+
+
+def test_suggest_again_works_when_google_is_unavailable(auth_client, monkeypatch):
+    _google(monkeypatch, PlacesUnavailable("down"))
+    trip_id = _swap_trip(auth_client)
+    activity_id = _seed_swap_activity(trip_id, swap_status="rejected")
+
+    assert auth_client.post(_swap_url(trip_id, activity_id, "reopen")).status_code == 200

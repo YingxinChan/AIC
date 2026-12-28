@@ -4,7 +4,7 @@ This is the step-by-step for showing the "itinerary reacts to weather" feature l
 
 ## What you're demonstrating
 
-The backend periodically re-checks the forecast for every upcoming trip. When a day is forecast to trigger any of the 7 weather conditions below, any **outdoor** activity still scheduled that day — and, for the 6 non-rain conditions, only if it's specifically tagged as vulnerable to that condition — gets a **suggested** swap for a real alternative nearby (via Claude), and the trip owner gets an email. Nothing changes in the itinerary until the traveler **accepts** the suggestion in the app (or **rejects** it to keep the original plan). In production this runs on a schedule (every 3 hours); for a demo, you trigger it on demand instead of waiting.
+The backend periodically re-checks the forecast for every upcoming trip. When a day is forecast to trigger any of the 7 weather conditions below, any **outdoor** activity still scheduled that day — and, for the 6 non-rain conditions, only if it's specifically tagged as vulnerable to that condition — gets a **suggested** swap for a real alternative nearby (Claude chooses it — from real places that are open at that time when a Google Places key is set, see below), and the trip owner gets an email. Nothing changes in the itinerary until the traveler **accepts** the suggestion in the app (or **rejects** it to keep the original plan). In production this runs on a schedule (every 3 hours); for a demo, you trigger it on demand instead of waiting.
 
 The swap is an **in-place substitution, not a day-swap**: the same activity row keeps its `day_date` and `time_slot`, only its name/location/coordinates change. A rained-out picnic on Day 3 becomes a museum visit still on Day 3, same time slot — nothing ever moves to a different day.
 
@@ -122,7 +122,7 @@ If you only want to show the swap without sending an email (e.g. rehearsing repe
 
 - **In the app:** refresh the itinerary page, click that day's tab — the activity now shows an amber **Suggested change** box with the alternative and the specific reason (e.g. "Reduced visibility expected (0.8km) — the view would be ruined"), plus **Accept** and **Reject** buttons. The activity itself is still the original plan at this point.
   - **Accept** → the card flips to the before/after view (original struck through, new alternative, the normal "Swapped" badge), and the map pin and indoor/outdoor badge move to the new venue.
-  - **Reject** → the original plan stays, with a small "Suggested swap declined" note and a **Suggest again** button. The scheduled check never re-suggests a rejected activity on its own; **Suggest again** brings the same suggestion back (no new Claude call).
+  - **Reject** → the original plan stays, with a small "Suggested swap declined" note and a **Suggest again** button. The scheduled check never re-suggests a rejected activity on its own; **Suggest again** brings the same suggestion back (no new Claude call). If the activity has been moved since and the venue isn't open at the new time, the suggestion is dropped instead, with a message.
   - **Suggest another** → Claude picks a *different* venue (never one already offered for that activity or already planned on the trip). Each card shows "Suggestion N of 3"; after the third the button disappears and the user can only accept or reject.
 - **In the inbox:** the trip owner's email says a change is *suggested* and shows the day, the original activity, the new one, and the reason — same layout regardless of which condition triggered it. It links to the trip, where they accept or reject.
 
@@ -167,6 +167,32 @@ asyncio.run(cleanup())
 The *current* state is on the `activities` row — no extra table needed for that. `swap_status` is `''` (never suggested), `'pending'`, `'accepted'` or `'rejected'`, with `swap_resolved_at` set when the user answers and `swap_attempts` counting Claude's suggestions in the current cycle (max 3, `swap_service.MAX_SWAP_ATTEMPTS`). A pending suggestion also keeps the alternative's pin and type in `alternate_lat` / `alternate_lng` / `alternate_type`, which only replace `lat` / `lng` / `type` on accept.
 
 Endpoints (all under `/api/trips/{trip_id}/itinerary/activities/{activity_id}/swap/`): `accept`, `reject`, `another` (new Claude suggestion), `reopen` ("Suggest again").
+
+Changing a card's **day** or **time** while a suggestion is pending withdraws it (its venue was only checked as open for the old slot); a declined suggestion stays declined after a time change. An accepted swap moves with the activity.
+
+## Where the suggested venue comes from: Google Places
+
+With `GOOGLE_PLACES_API_KEY` set, a suggestion is no longer a venue Claude made up. For each suggestion (the weather check's own, and "Suggest another") the backend:
+1. runs 3 searches around the original activity — museums and galleries, top attractions, parks and gardens — so both indoor and outdoor options exist and Claude can match the weather reason;
+2. keeps only places **open on that day at that time slot**, dropping permanently closed ones, the original venue, anything already planned elsewhere on the trip and anything the user declined (compared by meaning, so "British Museum" and "The British Museum" are the same place);
+3. gives Claude up to 15 of them, with the original prompt unchanged, and has it pick one by place id;
+4. saves Google's real name, address and map pin for the pick. A pick that isn't on the list gets one more try, then the request fails the same way a Claude error does (no suggestion, no attempt counted).
+
+With no key, Google down, an unknown location, or fewer than 3 open places, it falls back to Claude's own suggestion exactly as before. Only places fully open for the slot are offered (a place open for just part of it is left out), so a swap suggestion shows no opening-hours note. Reverting a swap checks the original plan afresh.
+
+Columns on `activities` that hold the result (all default to empty, so existing rows are untouched):
+
+| Column | Meaning |
+|---|---|
+| `place_id` | Google's id for the place the card shows (kept indefinitely — Google allows this). After an accept it is the alternate's id; after a revert it is cleared. |
+| `validation_status` | `verified`, `partly_open`, `closed_that_day`, `closed_at_time`, `permanently_closed`, `temporarily_closed`, `not_found`, or `''` (unchecked). Only a problem shows on the card. |
+| `validation_note` | That day's opening hours as Google words them, e.g. "Monday: 10:00 AM – 5:00 PM". |
+| `validated_at` | When it was checked. |
+| `alternate_place_id` | The Google id of a pending suggestion's venue; clears with the rest of the suggestion. |
+
+Places a user adds or edits by hand are looked up the same way but only **flagged**: their name, address and pin are never changed. Moving an accepted swap to another day or time rechecks its new venue.
+
+**Open question before real users:** Google's [Places policies](https://developers.google.com/maps/documentation/places/web-service/policies) allow coordinates to be cached for 30 days at most, allow place ids to be kept indefinitely, say not to copy and save business names and addresses, and require attribution when content is shown. We currently store Google's name, address and coordinates permanently and show no attribution, so decide between keeping only the place id and fetching details for display, or using Google just for opening hours. Keep the key off until then.
 
 ## Analysing what people choose: `swap_suggestions`
 
