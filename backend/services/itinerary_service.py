@@ -679,10 +679,14 @@ async def update_activity(
         await swap_service.withdraw_suggestion(db, activity, "discarded")
     # Moved to another day: a pending suggestion was for the old day's weather,
     # and a "declined" would otherwise block any suggestion for the new day's.
-    # (An accepted swap is the user's choice and moves with the activity.)
+    # Moved to another time: a pending suggestion's venue was only checked as open for the
+    # old slot, so it can't be accepted blindly. (A "declined" stays: the weather is the same.)
+    # An accepted swap is the user's choice and moves with the activity.
     elif (
-        "day_date" in data and data["day_date"] != activity.day_date
-        and activity.swap_status in ("pending", "rejected")
+        ("day_date" in data and data["day_date"] != activity.day_date
+         and activity.swap_status in ("pending", "rejected"))
+        or ("time_slot" in data and data["time_slot"] != activity.time_slot
+            and activity.swap_status == "pending")
     ):
         await swap_service.withdraw_suggestion(db, activity, "discarded")
 

@@ -2138,9 +2138,10 @@ def test_another_rejects_a_repeat_of_an_already_offered_venue(auth_client, monke
     assert [(r.attempt_number, r.outcome) for r in history_rows(activity_id)] == [(1, "pending")]
 
 
-# (state, the edit) -> the swap_status that remains. Only a change of *day*
-# resets a pending/rejected suggestion (the weather it was about is gone);
-# editing the time, or re-saving the same day, leaves it alone, and an
+# (state, the edit) -> the swap_status that remains. A change of *day* resets a
+# pending/rejected suggestion (the weather it was about is gone). A change of *time*
+# resets only a pending one (its venue was checked as open for the old slot); a declined
+# one stays declined. Re-saving the same day or time leaves everything alone, and an
 # accepted swap is the user's choice so it moves with the activity.
 @pytest.mark.parametrize("start, patch, expected_status", [
     ("pending",  {"day_date": (TODAY + timedelta(days=1)).isoformat()}, ""),
@@ -2148,6 +2149,9 @@ def test_another_rejects_a_repeat_of_an_already_offered_venue(auth_client, monke
     ("accepted", {"day_date": (TODAY + timedelta(days=1)).isoformat()}, "accepted"),
     ("pending",  {"day_date": TODAY.isoformat()},                       "pending"),
     ("rejected", {"time_slot": "14:00 - 16:00"},                        "rejected"),
+    ("pending",  {"time_slot": "14:00 - 16:00"},                        ""),
+    ("pending",  {"time_slot": "10:00 - 12:00"},                        "pending"),  # same time re-saved
+    ("accepted", {"time_slot": "14:00 - 16:00"},                        "accepted"),
 ])
 def test_moving_an_activity_to_another_day_resets_a_stale_suggestion(auth_client, start, patch, expected_status):
     trip_id = _swap_trip(auth_client)
