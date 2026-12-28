@@ -11,13 +11,16 @@ from schemas.personalisation import Preferences
 from services.personalisation_constants import CATEGORY_SCHEMA, activity_categories
 from services.personalisation_prompt import build_preference_prompt
 
-from services import swap_history
+from services import swap_history, swap_places
 
 MODEL = "claude-haiku-4-5"
 
 # Claude suggestions per activity per cycle: the weather check's own plus the
 # user's "Suggest another" requests.
 MAX_SWAP_ATTEMPTS = 3
+
+# Times Claude may be asked when its pick isn't one of the listed real places.
+MAX_PICK_ATTEMPTS = 2
 
 ALTERNATE_ACTIVITY_SCHEMA = {
     "type": "object",
@@ -118,11 +121,18 @@ async def find_alternative_activity(
             f'Suggest a different venue that still meets every requirement above.'
         )
 
+    # Real places open at this slot, when Google can supply them; otherwise Claude suggests
+    # a venue from its own knowledge exactly as before.
+    candidates = await swap_places.fetch_swap_candidates(
+        activity, trip, exclude_names=exclude_names, declined_names=declined_names,
+    )
+    by_id = {p.place_id: p for p in candidates}
+    schema = swap_places.with_place_id(ALTERNATE_ACTIVITY_SCHEMA) if candidates else ALTERNATE_ACTIVITY_SCHEMA
+    if candidates:
+        content += swap_places.prompt_block(candidates)
+
     client = anthropic.AsyncAnthropic(api_key=settings.anthropic_api_key, timeout=30.0)
-    response = await client.messages.create(
-        model=MODEL,
-        max_tokens=512,
-        system=(
+    system_prompt = (
             f"You suggest activity alternatives for {trip.destination} travel "
             f"itineraries when a planned activity is affected by weather. Suggest one "
             f"real, well-known venue reasonably close to the original activity's "
@@ -142,12 +152,28 @@ async def find_alternative_activity(
             f"state whether the venue you suggested is indoor or outdoor, matching "
             f"whichever you actually picked above — not always indoor."
             + (DECLINED_GUIDANCE if declined else "")
-        ),
-        messages=[{"role": "user", "content": content}],
-        output_config={"format": {"type": "json_schema", "schema": ALTERNATE_ACTIVITY_SCHEMA}},
     )
-    text = next(block.text for block in response.content if block.type == "text")
-    return json.loads(text)
+    if candidates:
+        system_prompt += swap_places.SYSTEM_SUFFIX
+
+    # A pick that isn't one of the listed places gets one more try, then the whole
+    # request fails (callers already handle that: no suggestion, no attempt counted).
+    for attempt in range(MAX_PICK_ATTEMPTS if candidates else 1):
+        response = await client.messages.create(
+            model=MODEL,
+            max_tokens=512,
+            system=system_prompt,
+            messages=[{"role": "user", "content": content}],
+            output_config={"format": {"type": "json_schema", "schema": schema}},
+        )
+        text = next(block.text for block in response.content if block.type == "text")
+        alternate = json.loads(text)
+        if not candidates:
+            return alternate
+        enriched = swap_places.enrich(alternate, by_id)
+        if enriched is not None:
+            return enriched
+    raise ValueError("the suggested place was not one of the listed places")
 
 
 async def suggest_swap(
@@ -178,6 +204,7 @@ async def suggest_swap(
     activity.alternate_lat = alternate["lat"]
     activity.alternate_lng = alternate["lng"]
     activity.alternate_type = alternate["type"]
+    activity.alternate_place_id = alternate.get("place_id", "")
     activity.swap_reason = reason
     # The per-metric scores (see weather_rules.score_activity()) that
     # actually triggered this suggestion — None for a rain-caused one, since
@@ -258,6 +285,7 @@ def clear_suggestion(activity: Activity) -> None:
     activity.alternate_lat = None
     activity.alternate_lng = None
     activity.alternate_type = ""
+    activity.alternate_place_id = ""
     activity.swap_reason = ""
     activity.swap_score_trace = None
 
@@ -288,6 +316,7 @@ async def revert_activity(
     activity.is_swapped = False
     activity.alternate_name = ""
     activity.alternate_location = ""
+    activity.alternate_place_id = ""
     activity.swap_reason = ""
     activity.swap_score_trace = None
     activity.reverted_at = datetime.utcnow()

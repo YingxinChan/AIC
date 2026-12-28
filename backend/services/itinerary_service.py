@@ -11,7 +11,7 @@ from core.config import settings
 from models.activity import Activity
 from models.trip import Trip
 from schemas.itinerary import CreateActivityRequest, UpdateActivityRequest
-from services import geocoding_service, swap_history, swap_service
+from services import geocoding_service, itinerary_places, place_check, swap_history, swap_service
 from services.personalisation_constants import CATEGORY_SCHEMA, activity_categories
 from services.personalisation_prompt import build_preference_prompt
 from services.personalisation_service import resolve_trip_preferences
@@ -327,6 +327,9 @@ async def get_itinerary(trip_id: int, db: AsyncSession, user_id: int) -> dict:
             ),
             "weather_sensitivity": a.weather_sensitivity,
             "is_fixed": a.is_fixed,
+            "place_id": a.place_id,
+            "validation_status": a.validation_status,
+            "validation_note": a.validation_note,
         })
 
     return {"days": [{"date": d, "activities": acts} for d, acts in sorted(days.items())]}
@@ -487,11 +490,16 @@ async def generate_itinerary(trip_id: int, db: AsyncSession, user_id: int) -> di
     if guidance:
         content += " " + guidance
 
-    try:
-        response = await client.messages.create(
-            model=MODEL,
-            max_tokens=max_tokens,
-            system=(
+    # Real places from Google for Claude to choose from. Empty (no key, Google down, too few
+    # results) means generation works exactly as it always has.
+    candidates = await itinerary_places.fetch_candidates(destination, trip.lat, trip.lng, num_days)
+    by_id = {p.place_id: p for p in candidates}
+    candidates_text = itinerary_places.format_candidates(candidates) if candidates else ""
+    schema = itinerary_places.with_place_id(ITINERARY_SCHEMA) if candidates else ITINERARY_SCHEMA
+    if candidates:
+        content += itinerary_places.prompt_block(candidates)
+
+    system_prompt = (
                 f"You plan {destination} travel itineraries. Prioritize the most iconic, "
                 f"must-see landmarks in {destination} that a first-time tourist would want "
                 f"to visit — do not skip famous landmarks in favor of only lesser-known "
@@ -525,9 +533,17 @@ async def generate_itinerary(trip_id: int, db: AsyncSession, user_id: int) -> di
                 f"day if that produces a better overall fit. "
                 f"For every activity, also tag weather_sensitivity as a list — empty if none "
                 f"apply. {WEATHER_SENSITIVITY_GUIDANCE}"
-            ),
+    )
+    if candidates:
+        system_prompt += itinerary_places.system_suffix(bool(trip.original_plan))
+
+    try:
+        response = await client.messages.create(
+            model=MODEL,
+            max_tokens=max_tokens,
+            system=system_prompt,
             messages=[{"role": "user", "content": content}],
-            output_config={"format": {"type": "json_schema", "schema": ITINERARY_SCHEMA}},
+            output_config={"format": {"type": "json_schema", "schema": schema}},
         )
     except anthropic.AuthenticationError:
         return {"status": "error", "message": "ANTHROPIC_API_KEY was rejected — check the key in backend/.env."}
@@ -551,6 +567,20 @@ async def generate_itinerary(trip_id: int, db: AsyncSession, user_id: int) -> di
             ),
         }
 
+    if candidates:
+        # The traveller's own ideas are never replaced: look them up so they get a real
+        # address and hours, and leave them out of the redo.
+        own_idea_slots = set()
+        if trip.original_plan:
+            own_idea_slots = await itinerary_places.resolve_unlisted(
+                data, num_days, destination, trip.lat, trip.lng, by_id,
+            )
+        await itinerary_places.regenerate_failed(
+            client, model=MODEL, system_prompt=system_prompt, itinerary_schema=ITINERARY_SCHEMA,
+            data=data, start=trip.start_date, num_days=num_days, by_id=by_id,
+            candidates_text=candidates_text, skip=own_idea_slots, own_ideas=trip.original_plan or "",
+        )
+
     # Fixed activities (already fetched above, and told to Claude in the
     # prompt) are never deleted or re-inserted — they survive a regenerate
     # untouched, which is the entire point of marking something fixed.
@@ -561,6 +591,8 @@ async def generate_itinerary(trip_id: int, db: AsyncSession, user_id: int) -> di
     for offset, day in enumerate(data["days"][:num_days]):
         day_date = trip.start_date + timedelta(days=offset)
         for activity in day["activities"]:
+            if candidates:
+                itinerary_places.finalize(activity, day_date, by_id)
             weather_sensitivity = activity.pop("weather_sensitivity", [])
             db.add(Activity(
                 trip_id=trip_id, day_date=day_date,
@@ -650,8 +682,24 @@ async def update_activity(
     ):
         await swap_service.withdraw_suggestion(db, activity, "discarded")
 
+    # Whether it is open depends on which place, which day and which time, so any of those
+    # changing makes the old result stale. The user's own choices are never altered: this
+    # only records a fresh result (or clears the old one when nothing can be confirmed).
+    # A swapped activity shows the alternate, which was already checked when suggested.
+    recheck = not activity.is_swapped and (
+        identity_changed
+        or ("day_date" in data and data["day_date"] != activity.day_date)
+        or ("time_slot" in data and data["time_slot"] != activity.time_slot)
+    )
+
     for field, value in data.items():
         setattr(activity, field, value)
+
+    if recheck:
+        for field, value in (await place_check.check_activity(
+            activity.name, trip.destination, activity.lat, activity.lng, activity.day_date, activity.time_slot,
+        )).items():
+            setattr(activity, field, value)
 
     await db.commit()
     return await get_itinerary(trip_id, db, user_id)
@@ -717,6 +765,10 @@ async def create_activity(
         body.name, body.location, body.type, trip.destination
     )
 
+    checked = await place_check.check_activity(
+        body.name, trip.destination, body.lat, body.lng, body.day_date, body.time_slot,
+    )
+
     db.add(Activity(
         trip_id=trip_id,
         day_date=body.day_date,
@@ -728,6 +780,7 @@ async def create_activity(
         lng=body.lng,
         is_fixed=body.is_fixed,
         weather_sensitivity=",".join(weather_sensitivity),
+        **checked,
     ))
     await db.commit()
     return await get_itinerary(trip_id, db, user_id)

@@ -25,6 +25,7 @@ import { useDragScroll } from '../../lib/useDragScroll'
 import { WeatherIcon, formatHour } from '../../lib/weatherDisplay'
 import { STRIP_VARIANTS, ITEM_VARIANTS, SPRING_SOFT } from '../../lib/motion'
 import { getTrip } from './tripsApi'
+import { placeNote } from './placeNote'
 import { getItinerary } from './itineraryApi'
 import { tripStatus, STATUS_STYLES } from './tripStatus'
 import { geocodeCity, geocodeAddress } from '../../lib/geocode'
@@ -2059,6 +2060,15 @@ export default function ItineraryPage() {
                           <p className="text-sm text-ink-muted">{activity.time_slot}</p>
                           <p className="text-sm text-ink-muted">{activity.location}</p>
                           <p className="text-sm text-ink-muted">{activity.description}</p>
+                          {/* Only when the place check found a problem. A confirmed place
+                              shows nothing, and a swapped card shows the alternate (checked
+                              when it was suggested) in the branch above instead. */}
+                          {!isPastDay && placeNote(activity) && (
+                            <p className="flex items-start gap-2 text-xs text-amber-800 mt-2">
+                              <AlertTriangle size={13} className="text-amber-500 shrink-0 mt-0.5" />
+                              {placeNote(activity)}
+                            </p>
+                          )}
                           {activity.swap_status === 'pending' && !isPastDay && (
                             <div className="mt-3 rounded-xl bg-amber-50 ring-1 ring-amber-200 p-3.5">
                               <p className="flex items-start gap-2 text-sm text-ink">

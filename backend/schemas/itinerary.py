@@ -20,6 +20,9 @@ class ActivityOut(BaseModel):
     swap_status: str
     weather_sensitivity: str
     is_fixed: bool
+    place_id: str = ""
+    validation_status: str = ""
+    validation_note: str = ""
 
 class ItineraryDayOut(BaseModel):
     date: date

@@ -28,6 +28,10 @@ class Settings(BaseSettings):
     # instead of the free tier's shared-IP pool. Empty stays on the free tier.
     openmeteo_api_key: str = ""
     anthropic_api_key: str = ""
+    # Activity validation (see services/places_service.py). Optional: with no key
+    # the app behaves as before and activities show no place check. Google Places
+    # (New) supplies real venues and their opening hours.
+    google_places_api_key: str = ""
     # Linked from notification emails ("View your itinerary" / "View your
     # trips") so the traveler can jump straight to the relevant page instead
     # of navigating there themselves. Defaults to local dev; production sets

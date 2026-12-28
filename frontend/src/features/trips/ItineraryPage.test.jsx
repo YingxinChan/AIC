@@ -2775,3 +2775,74 @@ test('a slow "Suggest another" response is ignored once the user has switched to
   expect(screen.getByText('Tate Modern')).toBeInTheDocument()
   expect(screen.queryByText('Camden Market Stroll')).not.toBeInTheDocument()
 })
+
+// --- Place check note (Google opening hours) ---
+
+test('shows a note on a card whose place is closed at that time, with the day\'s hours', async () => {
+  mockItineraryWith(mockGeneratedActivity({
+    id: 1, name: 'Hampstead Heath',
+    validation_status: 'closed_at_time', validation_note: 'Monday: 10:00 AM – 5:00 PM',
+  }))
+  renderAt(1)
+
+  await screen.findByText('Hampstead Heath')
+  expect(screen.getByText('This place may be closed at this time (Monday: 10:00 AM – 5:00 PM).')).toBeInTheDocument()
+})
+
+test.each([
+  ['closed_that_day', 'This place looks closed on this day.'],
+  ['permanently_closed', 'This place appears to be permanently closed.'],
+  ['not_found', "We couldn't confirm this place exists."],
+])('a %s place gets its note', async (status, text) => {
+  mockItineraryWith(mockGeneratedActivity({ id: 1, name: 'Hampstead Heath', validation_status: status }))
+  renderAt(1)
+
+  await screen.findByText('Hampstead Heath')
+  expect(screen.getByText(text)).toBeInTheDocument()
+})
+
+test('shows no note for a place Google confirmed, or one that was never checked', async () => {
+  mockItineraryWith(
+    mockGeneratedActivity({ id: 1, name: 'Confirmed Place', validation_status: 'verified', validation_note: 'Monday: 10:00 AM – 5:00 PM' }),
+    mockGeneratedActivity({ id: 2, name: 'Lunch with Mia', validation_status: '', validation_note: '' }),
+    mockGeneratedActivity({ id: 3, name: 'Old Activity' }),  // saved before the check existed: no fields at all
+  )
+  renderAt(1)
+
+  await screen.findByText('Confirmed Place')
+  expect(screen.queryByText(/This place|We couldn't confirm/)).not.toBeInTheDocument()
+  expect(screen.queryByText(/10:00 AM – 5:00 PM/)).not.toBeInTheDocument()
+})
+
+test('a swapped card shows no note, because the alternate was checked when it was suggested', async () => {
+  mockItineraryWith(mockGeneratedActivity({
+    id: 1, name: 'Hyde Park Walk', is_swapped: true, swap_status: 'accepted',
+    alternate_name: 'British Museum', alternate_location: 'Great Russell St', swap_reason: 'Heavy rain expected',
+    validation_status: 'closed_that_day',
+  }))
+  renderAt(1)
+
+  await screen.findByText('British Museum')
+  expect(screen.queryByText(/closed on this day/)).not.toBeInTheDocument()
+})
+
+test('a day that has already passed shows no note', async () => {
+  getTrip.mockResolvedValue({ destination: 'London', start_date: '2026-08-01', end_date: '2026-08-01' })
+  getItinerary.mockResolvedValue({ days: [{ date: '2026-08-01', activities: [
+    mockGeneratedActivity({ id: 1, name: 'Hampstead Heath', validation_status: 'closed_that_day' }),
+  ] }] })
+  renderAt(1)
+
+  await screen.findByText('Hampstead Heath')
+  expect(screen.queryByText(/closed on this day/)).not.toBeInTheDocument()
+})
+
+test('the note sits alongside a pending swap suggestion without hiding it', async () => {
+  mockItineraryWith(pendingSwapActivity({ id: 1, name: 'Hyde Park Walk', validation_status: 'closed_at_time' }))
+  renderAt(1)
+
+  await screen.findByText('Hyde Park Walk')
+  expect(screen.getByText('This place may be closed at this time.')).toBeInTheDocument()
+  expect(screen.getByText(/Suggested change:/)).toBeInTheDocument()
+  expect(screen.getByRole('button', { name: 'Accept swap for Hyde Park Walk' })).toBeInTheDocument()
+})
