@@ -18,7 +18,7 @@ from core.database import AsyncSessionLocal
 from core.security import hash_password
 from models.user import User
 
-MIN_PASSWORD_LENGTH = 12
+MIN_PASSWORD_LENGTH = 8
 
 
 def ask_new_password() -> str:
