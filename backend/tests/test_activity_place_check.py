@@ -19,7 +19,7 @@ def _place(pid, name, closed_days=()):
     names = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
     text = [f"{names[d]}: " + ("Closed" if d in closed_days else "10:00 AM – 5:00 PM") for d in range(7)]
     return Place(
-        place_id=pid, name=name, address=f"{name}, Google's address", lat=9.0, lng=9.0, business_status="OPERATIONAL",
+        place_id=pid, name=name, address=f"{name}, Google's address", lat=51.57, lng=-0.16, business_status="OPERATIONAL",
         periods=tuple({"open": {"day": d, "hour": 10, "minute": 0}, "close": {"day": d, "hour": 17, "minute": 0}}
                       for d in range(7) if d not in closed_days),
         weekday_text=tuple(text[1:] + text[:1]),

@@ -10,12 +10,13 @@ from datetime import date, datetime
 
 from services import activity_validation as av
 from services import places_service
-from services.itinerary_places import best_match
+from services.itinerary_places import best_match, km_between
 from services.places_service import PlacesUnavailable
 
 logger = logging.getLogger(__name__)
 
 SEARCH_RADIUS_METERS = 1500
+MAX_DISTANCE_KM = 3  # a match farther than this from the traveller's pin is another branch, not their place
 COLUMN_LIMIT = 255
 
 
@@ -37,7 +38,7 @@ async def check_activity(
         logger.warning("checking a user-added place failed: %s", exc)
         return unchecked()
     place = best_match(name, found, destination, near=(lat, lng))  # nearest branch if it is a chain
-    if place is None:
+    if place is None or km_between((lat, lng), (place.lat, place.lng)) > MAX_DISTANCE_KM:
         return unchecked()
     result = av.check_hours(place, day, time_slot)
     return {

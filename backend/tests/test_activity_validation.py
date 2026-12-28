@@ -106,3 +106,23 @@ def test_failing_statuses_are_the_ones_that_should_trigger_a_re_pick():
     assert av.FAILING_STATUSES == {av.CLOSED_THAT_DAY, av.CLOSED_AT_TIME, av.PERMANENTLY_CLOSED,
                                    av.TEMPORARILY_CLOSED, av.NOT_FOUND}
     assert av.PARTLY_OPEN not in av.FAILING_STATUSES and av.UNCHECKED not in av.FAILING_STATUSES
+
+
+# --- overnight slots ---------------------------------------------------------
+
+@pytest.mark.parametrize("slot, expected", [
+    ("22:00 - 00:00", (22 * 60, 24 * 60)),
+    ("23:00 - 01:00", (23 * 60, 25 * 60)),
+    ("10:00 - 12:00", (10 * 60, 12 * 60)),
+    ("10:00 - 10:00", None),     # no length
+    ("17:00 - 09:00", None),     # reversed, and far too long to be overnight
+])
+def test_slot_minutes_reads_overnight_slots(slot, expected):
+    assert av.slot_minutes(slot) == expected
+
+
+def test_an_overnight_slot_is_checked_against_the_opening_hours():
+    day = date(2026, 8, 1)
+    daytime_only = _place(periods=tuple(_period(d, 10, d, 17) for d in range(7)))
+    assert av.check_hours(daytime_only, day, "22:00 - 00:00").status == av.CLOSED_AT_TIME
+    assert av.check_hours(daytime_only, day, "23:00 - 01:00").status == av.CLOSED_AT_TIME

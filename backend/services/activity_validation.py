@@ -40,8 +40,10 @@ class HoursCheck:
 
 def slot_minutes(time_slot: str) -> tuple[int, int] | None:
     """(start, end) in minutes from midnight, or None when the free-text slot
-    can't be read reliably. A single time is treated as a one-hour visit; an
-    end at or before the start (overnight, or garbage) is unreadable."""
+    can't be read reliably. A single time is treated as a one-hour visit. An end
+    before the start is an overnight slot ("22:00 - 00:00", "23:00 - 01:00"): its end
+    falls on the next day, as long as that makes a plausible visit of 8 hours or less;
+    anything else (an end equal to the start, or a reversed range) is unreadable."""
     matches = _TIME_RE.findall(time_slot or "")
     if not matches:
         return None
@@ -56,8 +58,12 @@ def slot_minutes(time_slot: str) -> tuple[int, int] | None:
     if len(matches) == 1:
         return (start, start + 60)
     end = to_minutes(matches[1])
-    if end is None or end <= start:
+    if end is None or end == start:
         return None
+    if end < start:
+        end += _MINUTES_PER_DAY  # overnight: ends the next day
+        if end - start > 8 * 60:
+            return None
     return (start, end)
 
 

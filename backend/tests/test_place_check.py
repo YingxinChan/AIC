@@ -14,7 +14,7 @@ def _place(pid, name, closed_days=()):
     names = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
     text = [f"{names[d]}: " + ("Closed" if d in closed_days else "10:00 AM – 5:00 PM") for d in range(7)]
     return Place(
-        place_id=pid, name=name, address=f"{name} St", lat=51.5, lng=-0.1, business_status="OPERATIONAL",
+        place_id=pid, name=name, address=f"{name} St", lat=51.56, lng=-0.16, business_status="OPERATIONAL",
         periods=tuple({"open": {"day": d, "hour": 10, "minute": 0}, "close": {"day": d, "hour": 17, "minute": 0}}
                       for d in range(7) if d not in closed_days),
         weekday_text=tuple(text[1:] + text[:1]),
@@ -100,3 +100,16 @@ def test_a_different_place_with_a_similar_name_is_not_taken_for_the_one_the_user
 def test_the_destination_name_does_not_count_as_a_match(monkeypatch):
     _search(monkeypatch, [_place("eye", "London Eye")])
     assert _check(name="Tower of London") == pcheck.unchecked()
+
+
+def test_a_match_far_from_the_travellers_pin_is_another_branch_and_is_not_used(monkeypatch):
+    far = Place(place_id="far", name="Pret A Manger", address="a", lat=51.9, lng=0.5, business_status="OPERATIONAL", periods=None)
+    _search(monkeypatch, [far])
+    assert _check("Pret A Manger")["validation_status"] == ""  # unchecked, silent: it isn't their branch
+
+
+def test_the_branch_nearest_the_pin_is_the_one_checked(monkeypatch):
+    far = Place(place_id="far", name="Pret A Manger", address="a", lat=51.9, lng=0.5, business_status="OPERATIONAL", periods=None)
+    near = _place("near", "Pret A Manger")
+    _search(monkeypatch, [far, near])
+    assert _check("Pret A Manger")["place_id"] == "near"

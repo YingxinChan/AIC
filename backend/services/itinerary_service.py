@@ -493,6 +493,16 @@ async def generate_itinerary(trip_id: int, db: AsyncSession, user_id: int) -> di
     # Real places from Google for Claude to choose from. Empty (no key, Google down, too few
     # results) means generation works exactly as it always has.
     candidates = await itinerary_places.fetch_candidates(destination, trip.lat, trip.lng, num_days)
+    # A place the traveller has already booked (fixed) is theirs and stays where it is, so it
+    # isn't offered again: otherwise Claude could schedule it a second time on another day.
+    candidates = [
+        p for p in candidates
+        if not any(
+            (a.place_id and a.place_id == p.place_id)
+            or itinerary_places.same_place(a.name, p.name, destination)
+            for a in fixed_activities
+        )
+    ]
     by_id = {p.place_id: p for p in candidates}
     candidates_text = itinerary_places.format_candidates(candidates) if candidates else ""
     schema = itinerary_places.with_place_id(ITINERARY_SCHEMA) if candidates else ITINERARY_SCHEMA

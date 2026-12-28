@@ -8,6 +8,7 @@ the real name, address and coordinates onto the activity. Whenever Google can't 
 usable shortlist the caller simply doesn't use any of it and generation works as before.
 """
 import copy
+import re
 import json
 import logging
 import unicodedata
@@ -233,6 +234,32 @@ def _tokens(text: str) -> frozenset[str]:
     return frozenset(w for w in plain.lower().split() if len(w) >= 3 and w not in _STOP)
 
 
+def _initials(name: str) -> set[str]:
+    """What a name could be abbreviated to: the first letters of its words ("Victoria and
+    Albert Museum" -> "vam", or "va" without the kind-of-place word), skipping little words."""
+    words = [w for w in re.split(r"[^a-z]+", _fold(name)) if w and w not in _STOP]
+    distinctive = [w for w in words if w not in _GENERIC]
+    return {"".join(w[0] for w in group) for group in (words, distinctive) if len(group) >= 2}
+
+
+def _fold(text: str) -> str:
+    return unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode().lower()
+
+
+def _abbreviates(text: str, name: str) -> bool:
+    """Does `text` use an abbreviation of `name`, as in "V&A" for the Victoria and Albert Museum?
+    Only short all-capitals words count ("V&A", "MoMA", "BM"), never an ordinary word."""
+    initials = _initials(name)
+    if not initials:
+        return False
+    for word in re.findall(r"[A-Za-z][A-Za-z&.]{1,6}", text):
+        letters = re.sub(r"[^A-Za-z]", "", word)
+        capitals = sum(c.isupper() for c in word)
+        if 2 <= len(letters) <= 5 and capitals >= 2 and letters.lower() in initials:
+            return True
+    return False
+
+
 def same_place(wanted: str, found: str, destination: str = "") -> bool:
     """Is the place Google found the one the traveller named? Names match when they have the
     same distinctive words, or when one has at least two and the other contains all of them
@@ -241,6 +268,8 @@ def same_place(wanted: str, found: str, destination: str = "") -> bool:
     London" never matches "London Eye", and a single shared word never matches ("Hampstead
     Heath" is not "Hampstead Theatre", "Borough Market" is not "Borough Tap House"). With
     nothing distinctive on either side only an exact match counts."""
+    if _abbreviates(wanted, found) or _abbreviates(found, wanted):
+        return True
     a, b = _tokens(wanted), _tokens(found)
     if not a or not b:
         return False
@@ -264,6 +293,8 @@ def mentioned_in(text: str, name: str, destination: str = "") -> bool:
     its name appears in the text (every word, for a name made only of kind-of-place words such
     as "Tower Bridge"). Errs towards yes: the worst case is a place that is kept and flagged
     instead of replaced."""
+    if _abbreviates(text, name):
+        return True
     needed = (_tokens(name) - _GENERIC - _tokens(destination)) or _tokens(name)
     return bool(needed) and needed <= _tokens(text)
 
@@ -299,7 +330,7 @@ def own_idea_positions(
     return positions
 
 
-def _km(a: tuple[float, float], b: tuple[float, float]) -> float:
+def km_between(a: tuple[float, float], b: tuple[float, float]) -> float:
     """Distance in km between two (lat, lng) points."""
     from math import asin, cos, radians, sin, sqrt
     (lat1, lng1), (lat2, lng2) = a, b
@@ -319,7 +350,7 @@ def best_match(
     if not pool:
         return None
     if near and len(pool) > 1:
-        pool = sorted(pool, key=lambda p: _km(near, (p.lat, p.lng)))
+        pool = sorted(pool, key=lambda p: km_between(near, (p.lat, p.lng)))
     return pool[0]
 
 

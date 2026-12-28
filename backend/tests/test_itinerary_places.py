@@ -553,3 +553,24 @@ def test_a_name_made_only_of_kind_of_place_words_is_still_found_in_the_text():
     assert ip.mentioned_in("see Tower Bridge at sunset", "Tower Bridge", "London")
     assert not ip.mentioned_in("see the Tower of London", "Tower Bridge", "London")
     assert ip.mentioned_in("visit the Tower of London", "Tower of London", "London")
+
+
+# --- abbreviations ---------------------------------------------------------
+
+@pytest.mark.parametrize("wanted, found, expected", [
+    ("V&A", "Victoria and Albert Museum", True),
+    ("V&A Museum", "Victoria and Albert Museum", True),
+    ("MoMA", "Museum of Modern Art", True),
+    ("Victoria Park", "Victoria and Albert Museum", False),
+    ("The Museum", "Victoria and Albert Museum", False),
+    ("tea", "Tate Gallery", False),                      # an ordinary lower-case word is never an abbreviation
+])
+def test_abbreviations_match_only_when_they_are_short_capitals(wanted, found, expected):
+    assert ip.same_place(wanted, found, "London") is expected
+
+
+def test_an_own_idea_written_as_an_abbreviation_still_protects_the_place():
+    by_id = {"va": _place("va", name="Victoria and Albert Museum")}
+    data = _data([_activity("va", own_idea=True)])
+    assert ip.own_idea_positions(data, 1, by_id, "see the V&A and Hyde Park", "London") == {(0, 0)}
+    assert ip.own_idea_positions(data, 1, by_id, "I like vegan art", "London") == set()
