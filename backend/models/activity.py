@@ -81,9 +81,25 @@ class Activity(Base):
     alternate_lat: Mapped[float | None] = mapped_column(Float, nullable=True)
     alternate_lng: Mapped[float | None] = mapped_column(Float, nullable=True)
     alternate_type: Mapped[str] = mapped_column(String(10), default="", server_default="")
+    # The Google place behind the pending/chosen alternate ("" when it came from Claude alone).
+    # Alternates are filtered to places open at this activity's slot before Claude sees them,
+    # so there is no status to keep: the card shows nothing for a confirmed place.
+    alternate_place_id: Mapped[str] = mapped_column(String(255), default="", server_default="")
 
     # How many suggestions Claude has made for this activity in the current
     # cycle (1 = the weather check's own, 2.. = "Suggest another"); caps the
     # user-triggered ones at swap_service.MAX_SWAP_ATTEMPTS. Reset to 0 when a
     # suggestion is cleared. The full per-attempt record is in swap_suggestions.
     swap_attempts: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+
+    # Google Places check result (services/activity_validation.py). place_id is
+    # the Google place this activity was matched to ("" = never matched, e.g. a
+    # place the user typed that we haven't looked up). validation_status is one
+    # of the status constants in activity_validation ("" = not checked), with a
+    # short human note such as "Closed on Mondays". Only the id is meant to be
+    # kept long-term; status and note are re-derived whenever the activity is
+    # re-checked, because Google's terms restrict how long its content may be cached.
+    place_id: Mapped[str] = mapped_column(String(255), default="", server_default="")
+    validation_status: Mapped[str] = mapped_column(String(24), default="", server_default="")
+    validation_note: Mapped[str] = mapped_column(String(255), default="", server_default="")
+    validated_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)

@@ -521,3 +521,134 @@ def test_reopen_swap_puts_a_rejected_suggestion_back_to_pending():
     assert activity.swap_status == "pending"
     assert activity.swap_resolved_at is None
     assert activity.alternate_name == "British Museum"
+
+
+# --- real places (Google) in the swap request -------------------------------
+
+import pytest
+
+from services import swap_places
+from services.places_service import Place
+
+
+def _real_place(pid, name):
+    return Place(place_id=pid, name=name, address=f"{name}, London", lat=51.52, lng=-0.13, types=("museum",),
+                 periods=None)
+
+
+def _listed(monkeypatch, places):
+    async def fake(activity, trip, exclude_names=(), declined_names=()):
+        return places
+    monkeypatch.setattr(swap_places, "fetch_swap_candidates", fake)
+
+
+def _claude_replies(monkeypatch, *picks):
+    replies = [MagicMock(content=[MagicMock(type="text", text=json.dumps(p))]) for p in picks]
+    client = MagicMock()
+    client.messages.create = AsyncMock(side_effect=replies)
+    monkeypatch.setattr("services.swap_service.settings.anthropic_api_key", "fake-key")
+    monkeypatch.setattr("services.swap_service.anthropic.AsyncAnthropic", lambda **kw: client)
+    return client
+
+
+def _pick(pid, name="Claude's name"):
+    return {"name": name, "location": "Claude's address", "lat": 1.0, "lng": 2.0, "type": "indoor",
+            "categories": [], "place_id": pid}
+
+
+def test_a_listed_pick_comes_back_with_the_real_place_details(monkeypatch):
+    _listed(monkeypatch, [_real_place("g1", "British Museum")])
+    client = _claude_replies(monkeypatch, _pick("g1"))
+
+    result = asyncio.run(swap_service.find_alternative_activity(_activity(), _trip(), "Heavy rain expected"))
+
+    assert (result["name"], result["location"], result["lat"], result["lng"], result["place_id"], result["type"]) == \
+        ("British Museum", "British Museum, London", 51.52, -0.13, "g1", "indoor")
+    assert client.messages.create.await_count == 1
+
+
+def test_the_request_lists_the_places_and_keeps_the_original_prompt_first(monkeypatch):
+    _listed(monkeypatch, [_real_place("g1", "British Museum")])
+    client = _claude_replies(monkeypatch, _pick("g1"))
+
+    asyncio.run(swap_service.find_alternative_activity(
+        _activity(), _trip(), "Heavy rain expected", exclude_names=["Tower of London"], declined_names=["Tate Modern"],
+    ))
+
+    kwargs = client.messages.create.call_args.kwargs
+    prompt, system = kwargs["messages"][0]["content"], kwargs["system"]
+    assert prompt.startswith('The activity "Hyde Park Walk" at "Hyde Park" (time slot 10:00 - 12:00) is affected by this')
+    assert "Do not suggest any of those" in prompt and "declined: Tate Modern" in prompt
+    assert "g1 | British Museum | British Museum, London | museum | hours unknown" in prompt
+    assert system.startswith("You suggest activity alternatives for London") and "set place_id to its id" in system
+    assert swap_service.DECLINED_GUIDANCE in system
+    assert "place_id" in kwargs["output_config"]["format"]["schema"]["required"]
+
+
+def test_an_unlisted_pick_is_asked_again_once_and_the_second_answer_is_used(monkeypatch):
+    _listed(monkeypatch, [_real_place("g1", "British Museum")])
+    client = _claude_replies(monkeypatch, _pick("made-up"), _pick("g1"))
+
+    result = asyncio.run(swap_service.find_alternative_activity(_activity(), _trip(), "Heavy rain expected"))
+
+    assert result["place_id"] == "g1" and client.messages.create.await_count == 2
+
+
+def test_two_unlisted_picks_in_a_row_fail_the_request(monkeypatch):
+    _listed(monkeypatch, [_real_place("g1", "British Museum")])
+    client = _claude_replies(monkeypatch, _pick("made-up"), _pick(""))
+
+    with pytest.raises(ValueError):
+        asyncio.run(swap_service.find_alternative_activity(_activity(), _trip(), "Heavy rain expected"))
+    assert client.messages.create.await_count == swap_service.MAX_PICK_ATTEMPTS == 2
+
+
+def test_without_a_shortlist_the_request_is_exactly_as_before(monkeypatch):
+    _listed(monkeypatch, [])
+    client = _claude_replies(monkeypatch, {"name": "British Museum", "location": "Great Russell St", "lat": 51.5194,
+                                           "lng": -0.127, "type": "indoor", "categories": []})
+
+    result = asyncio.run(swap_service.find_alternative_activity(_activity(), _trip(), "Heavy rain expected"))
+
+    kwargs = client.messages.create.call_args.kwargs
+    assert "Real places" not in kwargs["messages"][0]["content"] and "place_id" not in kwargs["system"]
+    assert "place_id" not in kwargs["output_config"]["format"]["schema"]["properties"]
+    assert result["name"] == "British Museum" and "place_id" not in result
+    assert client.messages.create.await_count == 1
+
+
+def test_suggest_swap_keeps_the_alternates_place_id_and_clearing_it_resets_it():
+    activity = _activity()
+    alternate = {"name": "British Museum", "location": "x", "lat": 51.5, "lng": -0.12, "type": "indoor",
+                 "categories": [], "place_id": "g1"}
+    asyncio.run(swap_service.suggest_swap(_FakeDb(), activity, alternate, "Heavy rain"))
+    assert activity.alternate_place_id == "g1"
+    swap_service.clear_suggestion(activity)
+    assert activity.alternate_place_id == ""
+
+
+def test_a_suggestion_without_a_place_id_stores_an_empty_one():
+    activity = _activity()
+    asyncio.run(swap_service.suggest_swap(_FakeDb(), activity, {"name": "X", "location": "y", "lat": 1.0, "lng": 2.0,
+                                                               "type": "indoor", "categories": []}, "Heavy rain"))
+    assert activity.alternate_place_id == ""
+
+
+def test_reverting_clears_the_alternates_place_id():
+    activity = _activity(alternate_place_id="g1", is_swapped=True)
+    asyncio.run(swap_service.revert_activity(_FakeDb(), activity, "weather cleared"))
+    assert activity.alternate_place_id == ""
+
+
+class _FakeDb:
+    def add(self, *a, **k):
+        pass
+
+    async def commit(self):
+        pass
+
+    async def get(self, *a, **k):
+        return None  # revert looks the trip up to recheck the original; none here, and Google is off
+
+    async def execute(self, *a, **k):
+        raise AssertionError("no query expected")

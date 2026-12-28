@@ -11,7 +11,7 @@ from core.config import settings
 from models.activity import Activity
 from models.trip import Trip
 from schemas.itinerary import CreateActivityRequest, UpdateActivityRequest
-from services import geocoding_service, swap_history, swap_service
+from services import activity_validation, geocoding_service, itinerary_places, place_check, swap_history, swap_service
 from services.personalisation_constants import CATEGORY_SCHEMA, activity_categories
 from services.personalisation_prompt import build_preference_prompt
 from services.personalisation_service import resolve_trip_preferences
@@ -327,6 +327,9 @@ async def get_itinerary(trip_id: int, db: AsyncSession, user_id: int) -> dict:
             ),
             "weather_sensitivity": a.weather_sensitivity,
             "is_fixed": a.is_fixed,
+            "place_id": a.place_id,
+            "validation_status": a.validation_status,
+            "validation_note": a.validation_note,
         })
 
     return {"days": [{"date": d, "activities": acts} for d, acts in sorted(days.items())]}
@@ -487,11 +490,26 @@ async def generate_itinerary(trip_id: int, db: AsyncSession, user_id: int) -> di
     if guidance:
         content += " " + guidance
 
-    try:
-        response = await client.messages.create(
-            model=MODEL,
-            max_tokens=max_tokens,
-            system=(
+    # Real places from Google for Claude to choose from. Empty (no key, Google down, too few
+    # results) means generation works exactly as it always has.
+    candidates = await itinerary_places.fetch_candidates(destination, trip.lat, trip.lng, num_days)
+    # A place the traveller has already booked (fixed) is theirs and stays where it is, so it
+    # isn't offered again: otherwise Claude could schedule it a second time on another day.
+    candidates = [
+        p for p in candidates
+        if not any(
+            (a.place_id and a.place_id == p.place_id)
+            or itinerary_places.same_place(a.name, p.name, destination)
+            for a in fixed_activities
+        )
+    ]
+    by_id = {p.place_id: p for p in candidates}
+    candidates_text = itinerary_places.format_candidates(candidates) if candidates else ""
+    schema = itinerary_places.with_place_id(ITINERARY_SCHEMA) if candidates else ITINERARY_SCHEMA
+    if candidates:
+        content += itinerary_places.prompt_block(candidates)
+
+    system_prompt = (
                 f"You plan {destination} travel itineraries. Prioritize the most iconic, "
                 f"must-see landmarks in {destination} that a first-time tourist would want "
                 f"to visit — do not skip famous landmarks in favor of only lesser-known "
@@ -525,9 +543,17 @@ async def generate_itinerary(trip_id: int, db: AsyncSession, user_id: int) -> di
                 f"day if that produces a better overall fit. "
                 f"For every activity, also tag weather_sensitivity as a list — empty if none "
                 f"apply. {WEATHER_SENSITIVITY_GUIDANCE}"
-            ),
+    )
+    if candidates:
+        system_prompt += itinerary_places.system_suffix(bool(trip.original_plan))
+
+    try:
+        response = await client.messages.create(
+            model=MODEL,
+            max_tokens=max_tokens,
+            system=system_prompt,
             messages=[{"role": "user", "content": content}],
-            output_config={"format": {"type": "json_schema", "schema": ITINERARY_SCHEMA}},
+            output_config={"format": {"type": "json_schema", "schema": schema}},
         )
     except anthropic.AuthenticationError:
         return {"status": "error", "message": "ANTHROPIC_API_KEY was rejected — check the key in backend/.env."}
@@ -551,6 +577,24 @@ async def generate_itinerary(trip_id: int, db: AsyncSession, user_id: int) -> di
             ),
         }
 
+    own_idea_slots: set[tuple[int, int]] = set()
+    if candidates:
+        # The traveller's own ideas are never replaced: look them up so they get a real
+        # address and hours, and leave them out of the redo. That covers the ones Claude
+        # couldn't list and the ones it picked from the list.
+        if trip.original_plan:
+            own_idea_slots = itinerary_places.own_idea_positions(
+                data, num_days, by_id, trip.original_plan, destination,
+            )
+            await itinerary_places.resolve_unlisted(
+                data, num_days, destination, trip.lat, trip.lng, by_id, own_idea_slots,
+            )
+        await itinerary_places.regenerate_failed(
+            client, model=MODEL, system_prompt=system_prompt, itinerary_schema=ITINERARY_SCHEMA,
+            data=data, start=trip.start_date, num_days=num_days, by_id=by_id,
+            candidates_text=candidates_text, skip=own_idea_slots, own_ideas=trip.original_plan or "",
+        )
+
     # Fixed activities (already fetched above, and told to Claude in the
     # prompt) are never deleted or re-inserted — they survive a regenerate
     # untouched, which is the entire point of marking something fixed.
@@ -560,7 +604,9 @@ async def generate_itinerary(trip_id: int, db: AsyncSession, user_id: int) -> di
     )
     for offset, day in enumerate(data["days"][:num_days]):
         day_date = trip.start_date + timedelta(days=offset)
-        for activity in day["activities"]:
+        for index, activity in enumerate(day["activities"]):
+            if candidates:
+                itinerary_places.finalize(activity, day_date, by_id, own_idea=(offset, index) in own_idea_slots)
             weather_sensitivity = activity.pop("weather_sensitivity", [])
             db.add(Activity(
                 trip_id=trip_id, day_date=day_date,
@@ -643,15 +689,41 @@ async def update_activity(
         await swap_service.withdraw_suggestion(db, activity, "discarded")
     # Moved to another day: a pending suggestion was for the old day's weather,
     # and a "declined" would otherwise block any suggestion for the new day's.
-    # (An accepted swap is the user's choice and moves with the activity.)
+    # Moved to another time: a pending suggestion's venue was only checked as open for the
+    # old slot, so it can't be accepted blindly. (A "declined" stays: the weather is the same.)
+    # An accepted swap is the user's choice and moves with the activity.
     elif (
-        "day_date" in data and data["day_date"] != activity.day_date
-        and activity.swap_status in ("pending", "rejected")
+        ("day_date" in data and data["day_date"] != activity.day_date
+         and activity.swap_status in ("pending", "rejected"))
+        or ("time_slot" in data and data["time_slot"] != activity.time_slot
+            and activity.swap_status == "pending")
     ):
         await swap_service.withdraw_suggestion(db, activity, "discarded")
 
+    # Whether it is open depends on which place, which day and which time, so any of those
+    # changing makes the old result stale. The user's own choices are never altered: this
+    # only records a fresh result (or clears the old one when nothing can be confirmed).
+    # A swapped activity shows the alternate, so it is the alternate that gets rechecked.
+    recheck = (
+        identity_changed
+        or ("day_date" in data and data["day_date"] != activity.day_date)
+        or ("time_slot" in data and data["time_slot"] != activity.time_slot)
+    )
+
     for field, value in data.items():
         setattr(activity, field, value)
+
+    if recheck:
+        checked = await place_check.check_activity(
+            activity.alternate_name if activity.is_swapped else activity.name,
+            trip.destination, activity.lat, activity.lng, activity.day_date, activity.time_slot,
+        )
+        if not identity_changed and not checked["place_id"]:
+            # Only the day or time changed, so it is the same place. Google being down (or not
+            # matching this time) shouldn't make us forget which place it is.
+            checked["place_id"] = activity.place_id
+        for field, value in checked.items():
+            setattr(activity, field, value)
 
     await db.commit()
     return await get_itinerary(trip_id, db, user_id)
@@ -717,6 +789,10 @@ async def create_activity(
         body.name, body.location, body.type, trip.destination
     )
 
+    checked = await place_check.check_activity(
+        body.name, trip.destination, body.lat, body.lng, body.day_date, body.time_slot,
+    )
+
     db.add(Activity(
         trip_id=trip_id,
         day_date=body.day_date,
@@ -728,6 +804,7 @@ async def create_activity(
         lng=body.lng,
         is_fixed=body.is_fixed,
         weather_sensitivity=",".join(weather_sensitivity),
+        **checked,
     ))
     await db.commit()
     return await get_itinerary(trip_id, db, user_id)
@@ -781,7 +858,7 @@ def _require_actionable(activity: Activity) -> None:
 async def reopen_swap_for_user(trip_id: int, activity_id: int, db: AsyncSession, user_id: int) -> dict:
     """"Suggest again" on a rejected suggestion: back to pending with the same
     alternative (no Claude call). Already pending is a no-op."""
-    await _get_owned_trip(db, trip_id, user_id)
+    trip = await _get_owned_trip(db, trip_id, user_id)
     activity = await _get_owned_activity(db, trip_id, activity_id, lock=True)
 
     if activity.swap_status == "pending":
@@ -794,6 +871,22 @@ async def reopen_swap_for_user(trip_id: int, activity_id: int, db: AsyncSession,
         )
         raise HTTPException(status_code=409, detail=detail)
     _require_actionable(activity)
+
+    # The suggestion was chosen for the time the activity had then. If it has been moved since,
+    # make sure the venue is still open for the new slot before it can be accepted blindly.
+    if activity.alternate_name:
+        checked = await place_check.check_activity(
+            activity.alternate_name, trip.destination, activity.alternate_lat or activity.lat,
+            activity.alternate_lng or activity.lng, activity.day_date, activity.time_slot,
+        )
+        if checked["validation_status"] in (*activity_validation.FAILING_STATUSES, "partly_open"):
+            await swap_service.withdraw_suggestion(db, activity, "discarded")
+            await db.commit()
+            raise HTTPException(
+                status_code=409,
+                detail="That place isn't open at this time, so the suggestion was removed. "
+                       "A new one will come with the next weather check.",
+            )
 
     await swap_service.reopen_swap(db, activity)
     return await get_itinerary(trip_id, db, user_id)

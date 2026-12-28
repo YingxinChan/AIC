@@ -133,10 +133,35 @@ Some things take too long to do while a user is waiting for a response. The orig
 
 **What's actually implemented instead:** `itinerary_service.py` calls Claude Haiku directly and synchronously inside the request handler for `POST /api/trips/{id}/itinerary/generate` — no job queue, no polling. A single Haiku call for a few days' worth of activities is fast enough that this didn't need the extra moving parts, so the flow is just:
 1. User clicks "Generate" → frontend sends `POST /api/trips/1/itinerary/generate`
-2. Backend calls Claude Haiku, waits for the response, saves the activities to the DB
+2. Backend calls Claude Haiku, waits for the response, saves the activities to the DB (with a Google Places key set, Claude first gets a list of real places to choose from — see "Real places" below)
 3. Backend returns the generated itinerary in the same response
 
 The Celery/Redis setup in `core/celery.py` is still there and still works — it's just unused for this feature. If a future feature genuinely needs a background job (e.g. something slower, or the ML pipeline), it's already wired up and ready.
+
+### Real places — Google Places
+
+Left alone, Claude invents each venue's name, address and map pin, and nothing checks the place exists or is open. With `GOOGLE_PLACES_API_KEY` set, Google supplies the venues and Claude only *chooses* from them. **With no key the app behaves exactly as it did before.** The files:
+
+| File | Job |
+|---|---|
+| `services/places_service.py` | The Google Places (New) client: text and nearby search, retries, a one-hour cache. Never puts the key in an error. |
+| `services/activity_validation.py` | Pure logic: is this place open on this day and time slot? Returns `verified`, `partly_open`, `closed_that_day`, `closed_at_time`, `permanently_closed`, `temporarily_closed` or `not_found`. |
+| `services/place_candidates.py` | 5 generic searches (sights, museums, parks, food, evening) → a shortlist of up to 100 real places for a trip. |
+| `services/itinerary_places.py` | Generation: gives Claude the list, checks each pick, redoes failures, and saves Google's real details. |
+| `services/swap_places.py` | Swaps and "Suggest another": 3 searches around the original activity, keeping only places open at its slot. |
+| `services/place_check.py` | Places a user adds or edits by hand: looked up and flagged, never changed. |
+
+How generation works with a key:
+1. **Shortlist:** Google returns real places with their opening hours. If Google is down, or returns fewer than 3 places a day, generation falls back to the old behaviour. ("Enough" means at least 4 places per day, since the prompt asks for 3–4 activities a day.)
+2. **Claude picks** by place id and must not invent one. Anything the traveller asked for in their own ideas is kept: Claude flags those activities (`own_idea`), and the code only believes a flag when the traveller's text really mentions the place (so "British food" doesn't protect the British Museum, and a venue Claude invented isn't taken for the traveller's). A flagged idea may be picked from the list or named freely, and is looked up on Google for real details; with several branches of a chain, the one nearest the trip is used.
+3. **Check:** each pick is checked against its day and time slot. Failing picks go back to Claude (up to 2 rounds, one call per round). A redo is applied whole or not at all, and a place picked twice has its repeat redone.
+4. **Save:** the real name, address and map pin from Google, plus a status and a one-line note.
+
+The traveller's own ideas and anything a user adds or edits are **never replaced or removed** — if one is closed it stays in the plan with a warning. A place Google can't match (such as "Lunch with Mia") is simply left unchecked, with no warning. The itinerary card shows a one-line note only when something is wrong; a confirmed place shows nothing.
+
+Names are matched by meaning, ignoring kind-of-place words ("park", "market"), the city's name and accents, so one shared word never makes two places the same ("Hyde Park" is not "Regent's Park", "Borough Market" is not "Borough Tap House").
+
+Known limits: Google's regular hours don't include holiday or one-off closures; and Google's terms limit how long its content may be stored and require attribution, which still needs a decision before real users (see `docs/SETUP.md`).
 
 ---
 
@@ -246,6 +271,7 @@ Several services return placeholder responses right now. This is intentional —
 | Trip CRUD | `services/trips_service.py` | **Done** |
 | Flight selection → trip timing | `services/trips_service.py` (`select_flight`) | **Done** |
 | Itinerary generation (Claude Haiku) | `services/itinerary_service.py` | **Done** |
+| Real places and opening hours (Google Places, optional) | `services/places_service.py`, `itinerary_places.py`, `swap_places.py`, `place_check.py` | **Done** (off without a key; Google terms to be settled before launch) |
 | Activity swap (weather-triggered suggestion, accept/reject) | `services/auto_swap_service.py`, `services/swap_service.py`, `services/itinerary_service.py` (`accept_swap_for_user` / `reject_swap_for_user`) | **Done** |
 | Weather forecast | `services/weather_service.py` | Stub |
 | Flight search | `services/flights_service.py` | **Done** (mock data — real API integration is future work) |

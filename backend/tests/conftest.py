@@ -13,6 +13,14 @@ from models.trip import Trip
 from models.swap_suggestion import SwapSuggestion
 
 
+@pytest.fixture(autouse=True)
+def _never_call_real_google(monkeypatch):
+    """backend/.env holds a real Google key, and every test shares it. Without this, any
+    test that generates an itinerary would make live (billable) Places requests. Tests that
+    want Google behaviour fake the places_service functions themselves."""
+    monkeypatch.setattr(settings, "google_places_api_key", "")
+
+
 # NullPool + statement_cache_size=0 is required for Supabase (pgbouncer in
 # transaction mode). NullPool prevents asyncpg "operation in progress" errors
 # when TestClient makes multiple sequential requests in one test function.

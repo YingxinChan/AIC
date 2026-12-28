@@ -120,6 +120,26 @@ You should see:
 
 If anything shows ✗, check that your `.env` file is in the `backend/` folder and the values are correct.
 
+### 7. (Optional) Real places and opening hours — Google Places
+
+With a Google Places key, itineraries and weather swaps use **real venues that are open at the planned time**, instead of venues Claude makes up. **Without a key everything still works exactly as before**, so you can skip this unless you're working on that feature.
+
+1. In the [Google Cloud console](https://console.cloud.google.com/), pick a project and turn on billing (a new account gets a free trial credit; nothing is charged unless you upgrade to a paid account yourself).
+2. Enable **Places API (New)**. It is a different product from the older "Places API".
+3. Create an API key under *Credentials* and restrict it to **Places API (New)** only. Set a budget alert too.
+4. Add it to `backend/.env` yourself (never paste it into chat or commit it):
+   ```
+   GOOGLE_PLACES_API_KEY=your_key_here
+   ```
+
+**Cost:** opening hours bill at Google's Enterprise tier (roughly $35 per 1,000 requests, with a monthly free allowance — check the billing page for the current numbers). Generating a trip makes about 5 searches (plus one for each of the traveller's own ideas, up to 6), each weather suggestion or "Suggest another" makes 3, and adding or editing an activity makes 1.
+
+**Tests never use the key.** `tests/conftest.py` blanks it for every test, so running the suite can't spend money.
+
+**Before turning the key on for real users:** Google's [Places policies](https://developers.google.com/maps/documentation/places/web-service/policies) say coordinates may be cached for 30 days at most, place ids can be kept indefinitely, business names and addresses shouldn't be copied and saved, and attribution is required when the content is shown. The app currently saves Google's name, address and coordinates and shows no attribution, so this needs a decision first. See `docs/DEMO_WEATHER_SWAP.md`.
+
+**Database:** this feature added columns to `activities`. After pulling, run `alembic upgrade head` from `backend/` (the shared dev database is already up to date).
+
 ### 6. Start the backend
 
 **Mac/Linux:**
