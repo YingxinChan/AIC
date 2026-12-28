@@ -1731,9 +1731,13 @@ def test_editing_unrelated_fields_keeps_a_pending_suggestion(auth_client):
     trip_id = _swap_trip(auth_client)
     activity_id = _seed_swap_activity(trip_id)
 
-    auth_client.patch(
-        f"/api/trips/{trip_id}/itinerary/activities/{activity_id}", json={"time_slot": "14:00 - 16:00"},
+    # The edit form resubmits the time even when it didn't change; only a new time
+    # withdraws a suggestion (see the parametrized moving test below).
+    response = auth_client.patch(
+        f"/api/trips/{trip_id}/itinerary/activities/{activity_id}",
+        json={"time_slot": "10:00 - 12:00", "is_fixed": False},
     )
+    assert response.status_code == 200
 
     row = _get_activity_row(activity_id)
     assert row.swap_status == "pending"
