@@ -1,6 +1,8 @@
+import logging
 from datetime import date, datetime, time, timedelta
 
 from sqlalchemy import select
+from sqlalchemy.exc import InvalidRequestError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from models.activity import Activity
@@ -83,6 +85,25 @@ def _check_revert(forecast_day: dict, activity: Activity, hourly: list[dict] | N
         else activity.swap_score_trace.get("scores", {})
     )
     return should_revert(scores_at_swap, forecast_day, activity, hourly)
+
+
+logger = logging.getLogger(__name__)
+
+
+async def _reread_locked(db: AsyncSession, activity: Activity) -> bool:
+    """Re-read an activity under a row lock, because the lists this job works from were read
+    before slow weather and Claude calls and the user may have acted since. False means the
+    user deleted it in the meantime: skip that one row, never stop the run for everyone after
+    it. (No rollback: the failed read changed nothing, and a rollback would expire every other
+    object this run is still holding.)"""
+    activity_id = activity.id  # before the read: a failed refresh leaves the object expired
+    try:
+        await db.refresh(activity, with_for_update=True)
+    except InvalidRequestError:
+        await db.commit()  # nothing was locked or changed; just end the transaction cleanly
+        logger.info("auto_swap: activity %s was deleted mid-run, skipping it", activity_id)
+        return False
+    return True
 
 
 async def run_auto_swap(db: AsyncSession) -> dict:
@@ -305,7 +326,8 @@ async def run_auto_swap(db: AsyncSession) -> dict:
                     # Re-read under a row lock and only withdraw what is still
                     # pending — otherwise we'd wipe the venue off an accepted swap
                     # or erase a rejection.
-                    await db.refresh(activity, with_for_update=True)
+                    if not await _reread_locked(db, activity):
+                        continue
                     if activity.swap_status != "pending":
                         await db.commit()  # release the lock; nothing to change
                         continue
@@ -322,6 +344,13 @@ async def run_auto_swap(db: AsyncSession) -> dict:
                     continue  # inside the commit window — don't flip-flop this close to the activity
                 revert_info = _check_revert(forecast_day, activity, hourly_for_day)
                 if revert_info is None:
+                    continue
+                # Same reasoning as the withdraw loop above: re-read under a lock, and only revert
+                # what is still a swap (it may have been deleted, or edited back by the user).
+                if not await _reread_locked(db, activity):
+                    continue
+                if not activity.is_swapped:
+                    await db.commit()  # release the lock; nothing to change
                     continue
                 previous_alternate_name = activity.alternate_name
                 previous_alternate_location = activity.alternate_location
