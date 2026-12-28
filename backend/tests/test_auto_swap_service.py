@@ -1127,3 +1127,119 @@ def test_auto_swap_skips_an_activity_the_user_edited_while_claude_was_thinking(a
     assert activity.swap_status == ""
     assert activity.alternate_name == ""
     assert history_rows(activity_id) == []
+
+
+# --- an activity deleted by the user while the job is running -------------------------------
+# The job reads its lists up front, then does slow work (weather, Claude) before touching each
+# row. A user deleting an activity in that window must skip that one row, never stop the run
+# for everyone after it.
+
+def _delete_activity_elsewhere(activity_id):
+    async def _inner():
+        async with _TestSessionLocal() as db:
+            await db.delete((await db.execute(select(Activity).where(Activity.id == activity_id))).scalar_one())
+            await db.commit()
+    thread = threading.Thread(target=lambda: asyncio.run(_inner()))
+    thread.start()
+    thread.join()
+
+
+def _activity_exists(activity_id):
+    async def _inner():
+        async with _TestSessionLocal() as db:
+            return (await db.execute(select(Activity).where(Activity.id == activity_id))).scalar_one_or_none() is not None
+    return asyncio.run(_inner())
+
+
+def test_auto_swap_survives_a_pending_activity_deleted_mid_run(auth_client, monkeypatch):
+    trip_id = _create_trip(auth_client, monkeypatch)
+    pending = dict(
+        swap_status="pending", alternate_name="British Museum", alternate_location="Great Russell St",
+        alternate_lat=51.5194, alternate_lng=-0.1270, alternate_type="indoor",
+        swap_reason="Heavy rain expected (80% chance)",
+    )
+    doomed = _add_activity(trip_id, "outdoor", name="Doomed Walk", time_slot="09:00 - 10:00", **pending)
+    survivor = _add_activity(trip_id, "outdoor", name="Survivor Walk", time_slot="14:00 - 16:00", **pending)
+    _mock_weather(monkeypatch, forecast=[{
+        "date": TODAY.isoformat(), "heavy_rain_warning": False, "heavy_rain_probability": 2.0,
+        "temp_min": 12, "temp_max": 20,
+    }])
+    _mock_hourly_weather(monkeypatch)
+    _mock_find_alternative(monkeypatch)
+
+    import services.auto_swap_service as module
+    real_evaluate, deleted = module._evaluate_activity, []
+
+    def delete_the_first_then_report_clear(forecast_day, activity, hourly):
+        if activity.id in (doomed, survivor) and not deleted:
+            deleted.append(activity.id)
+            _delete_activity_elsewhere(activity.id)  # the user removes it while the job is mid-run
+        if activity.id in (doomed, survivor):
+            return None  # the weather has cleared, so every pending suggestion is to be withdrawn
+        return real_evaluate(forecast_day, activity, hourly)
+    monkeypatch.setattr(module, "_evaluate_activity", delete_the_first_then_report_clear)
+
+    _run_auto_swap()  # must not raise
+
+    gone = deleted[0]
+    other = survivor if gone == doomed else doomed
+    assert not _activity_exists(gone)
+    assert _get_activity(other).swap_status == ""  # the rest of the run carried on and withdrew it
+
+
+def test_auto_swap_survives_a_swapped_activity_deleted_while_checking_for_a_revert(auth_client, monkeypatch):
+    trip_id = _create_trip_ending(auth_client, monkeypatch, days=5)
+    far_out_day = TODAY + timedelta(days=3)
+    swapped = dict(
+        is_swapped=True, alternate_name="British Museum", alternate_location="Great Russell St", swap_score_trace=None,
+        lat=51.5194, lng=-0.1270, original_lat=51.5073, original_lng=-0.1657, day_date=far_out_day,
+    )
+    doomed = _add_activity(trip_id, "indoor", name="Doomed Walk", time_slot="09:00 - 10:00", **swapped)
+    survivor = _add_activity(trip_id, "indoor", name="Survivor Walk", time_slot="14:00 - 16:00", **swapped)
+    _mock_weather(monkeypatch, forecast=[{
+        "date": far_out_day.isoformat(), "heavy_rain_warning": False, "heavy_rain_probability": 5.0, "rain_mm": 0,
+    }])
+    _mock_hourly_weather(monkeypatch)
+
+    import services.auto_swap_service as module
+    real_check, deleted = module._check_revert, []
+
+    def delete_the_first_checked(forecast_day, activity, hourly):
+        result = real_check(forecast_day, activity, hourly)
+        if activity.id in (doomed, survivor) and not deleted:
+            deleted.append(activity.id)
+            _delete_activity_elsewhere(activity.id)  # the user removes it just before the job reverts it
+        return result
+    monkeypatch.setattr(module, "_check_revert", delete_the_first_checked)
+
+    result = _run_auto_swap()  # must not raise
+
+    gone = deleted[0]
+    other = survivor if gone == doomed else doomed
+    assert not _activity_exists(gone)
+    assert _get_activity(other).is_swapped is False  # the other one was still reverted
+    assert [r["activity_id"] for r in result["reverted"] if r["trip_id"] == trip_id] == [other]
+
+
+def test_auto_swap_survives_an_activity_deleted_while_claude_is_thinking(auth_client, monkeypatch):
+    trip_id = _create_trip(auth_client, monkeypatch)
+    first = _add_activity(trip_id, "outdoor", name="Doomed Walk", time_slot="09:00 - 10:00")
+    second = _add_activity(trip_id, "outdoor", name="Survivor Walk", time_slot="14:00 - 16:00")
+    _mock_weather(monkeypatch)
+    _mock_hourly_weather(monkeypatch)
+    deleted = []
+
+    async def find(activity, trip, reason, **kw):
+        if activity.id in (first, second) and not deleted:  # this job runs over every trip in the DB
+            deleted.append(activity.id)
+            _delete_activity_elsewhere(activity.id)  # removed while Claude is still answering
+        return {"name": f"Museum for {activity.id}", "location": "Somewhere", "lat": 51.5, "lng": -0.12, "type": "indoor"}
+    monkeypatch.setattr("services.auto_swap_service.swap_service.find_alternative_activity", find)
+
+    result = _run_auto_swap()  # must not raise
+
+    gone = deleted[0]
+    other = second if gone == first else first
+    assert not _activity_exists(gone)
+    assert _get_activity(other).swap_status == "pending"
+    assert [s["activity_id"] for s in result["swapped"] if s["trip_id"] == trip_id] == [other]
