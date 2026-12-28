@@ -557,16 +557,26 @@ def test_a_name_made_only_of_kind_of_place_words_is_still_found_in_the_text():
 
 # --- abbreviations ---------------------------------------------------------
 
-@pytest.mark.parametrize("wanted, found, expected", [
-    ("V&A", "Victoria and Albert Museum", True),
-    ("V&A Museum", "Victoria and Albert Museum", True),
-    ("MoMA", "Museum of Modern Art", True),
-    ("Victoria Park", "Victoria and Albert Museum", False),
-    ("The Museum", "Victoria and Albert Museum", False),
-    ("tea", "Tate Gallery", False),                      # an ordinary lower-case word is never an abbreviation
+@pytest.mark.parametrize("wanted, found", [
+    ("V&A", "Victoria and Albert Museum"),
+    ("MoMA", "Museum of Modern Art"),
+    ("HMS Belfast", "Hackney Marshes South"),
+    ("V&A", "Vauxhall Arches"),
 ])
-def test_abbreviations_match_only_when_they_are_short_capitals(wanted, found, expected):
-    assert ip.same_place(wanted, found, "London") is expected
+def test_an_abbreviation_never_makes_two_places_the_same_place(wanted, found):
+    # Abbreviations only decide whether to keep a traveller's idea (below). Using them to say two
+    # places are the same is far too loose: "HMS Belfast" would match "Hackney Marshes South".
+    assert ip.same_place(wanted, found, "London") is False
+
+
+@pytest.mark.parametrize("text, name, expected", [
+    ("see the V&A and Hyde Park", "Victoria and Albert Museum", True),
+    ("a trip to MoMA", "Museum of Modern Art", True),
+    ("I like vegan art", "Victoria and Albert Museum", False),   # ordinary words are not abbreviations
+    ("we love tea", "Tate Gallery", False),
+])
+def test_an_abbreviation_in_the_text_counts_as_mentioning_the_place(text, name, expected):
+    assert ip.mentioned_in(text, name, "London") is expected
 
 
 def test_an_own_idea_written_as_an_abbreviation_still_protects_the_place():

@@ -268,8 +268,6 @@ def same_place(wanted: str, found: str, destination: str = "") -> bool:
     London" never matches "London Eye", and a single shared word never matches ("Hampstead
     Heath" is not "Hampstead Theatre", "Borough Market" is not "Borough Tap House"). With
     nothing distinctive on either side only an exact match counts."""
-    if _abbreviates(wanted, found) or _abbreviates(found, wanted):
-        return True
     a, b = _tokens(wanted), _tokens(found)
     if not a or not b:
         return False
