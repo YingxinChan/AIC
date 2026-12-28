@@ -140,7 +140,7 @@ With a Google Places key, itineraries and weather swaps use **real venues that a
 
 **Database:** this feature added columns to `activities`. After pulling, run `alembic upgrade head` from `backend/` (the shared dev database is already up to date).
 
-### 6. Start the backend
+### 8. Start the backend
 
 **Mac/Linux:**
 ```bash
@@ -158,7 +158,7 @@ Backend runs at: http://localhost:8000
 API docs (auto-generated): http://localhost:8000/docs
 Health check: http://localhost:8000/api/health
 
-### 8. Run backend tests
+### 9. Run backend tests
 
 **Mac/Linux:**
 ```bash
