@@ -26,7 +26,7 @@ def _place(periods="museum", **kwargs):
     ("9:30-10:15", (570, 615)),
     ("Afternoon (14:00 - 17:00)", (840, 1020)),
     ("14:00", (840, 900)),             # a single time is a one-hour visit
-    ("22:00 - 01:00", None),           # overnight / end before start is unreadable
+    ("22:00 - 01:00", (1320, 1500)),   # overnight: ends the next day
     ("10:00 - 10:00", None),
     ("25:00 - 26:00", None),
     ("Morning", None),

@@ -15,11 +15,11 @@ from tests.test_itinerary import (
 SAT, SUN = "2026-08-01", "2026-08-02"  # the default test trip's two days
 
 
-def _place(pid, name, closed_days=()):
+def _place(pid, name, closed_days=(), lat=51.57, lng=-0.16):
     names = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
     text = [f"{names[d]}: " + ("Closed" if d in closed_days else "10:00 AM – 5:00 PM") for d in range(7)]
     return Place(
-        place_id=pid, name=name, address=f"{name}, Google's address", lat=51.57, lng=-0.16, business_status="OPERATIONAL",
+        place_id=pid, name=name, address=f"{name}, Google's address", lat=lat, lng=lng, business_status="OPERATIONAL",
         periods=tuple({"open": {"day": d, "hour": 10, "minute": 0}, "close": {"day": d, "hour": 17, "minute": 0}}
                       for d in range(7) if d not in closed_days),
         weekday_text=tuple(text[1:] + text[:1]),
@@ -30,6 +30,9 @@ def _place(pid, name, closed_days=()):
 def isolated(monkeypatch):
     monkeypatch.setattr("services.itinerary_service.settings.anthropic_api_key", "")  # skip the tagging call
     monkeypatch.setattr(places_service.settings, "google_places_api_key", "k")
+
+
+AT_SEEDED_PIN = {"lat": 51.5073, "lng": -0.1657}  # where _seed_swap_activity puts it
 
 
 def _google(monkeypatch, result, calls=None):
@@ -189,7 +192,7 @@ def test_accepting_a_swap_makes_the_place_fields_describe_the_venue_the_card_now
 
 def test_moving_an_accepted_swap_to_a_day_its_new_venue_is_closed_flags_it(auth_client, monkeypatch):
     tomorrow = TODAY + timedelta(days=1)
-    _google(monkeypatch, [_place("britishmuseum", "British Museum", closed_days=((tomorrow.weekday() + 1) % 7,))])
+    _google(monkeypatch, [_place("britishmuseum", "British Museum", closed_days=((tomorrow.weekday() + 1) % 7,), **AT_SEEDED_PIN)])
     trip_id = _swap_trip(auth_client)
     activity_id = _seed_swap_activity(trip_id, swap_status="accepted", alternate_place_id="britishmuseum")
 
@@ -202,7 +205,7 @@ def test_moving_an_accepted_swap_to_a_day_its_new_venue_is_closed_flags_it(auth_
 
 
 def test_moving_an_accepted_swap_to_a_day_its_venue_is_open_flags_nothing(auth_client, monkeypatch):
-    _google(monkeypatch, [_place("britishmuseum", "British Museum")])
+    _google(monkeypatch, [_place("britishmuseum", "British Museum", **AT_SEEDED_PIN)])
     trip_id = _swap_trip(auth_client)
     activity_id = _seed_swap_activity(trip_id, swap_status="accepted", alternate_place_id="britishmuseum")
 
@@ -232,7 +235,7 @@ def test_reverting_a_swap_clears_place_fields_that_described_the_alternate(auth_
 
 def test_reverting_a_swap_checks_the_original_again_so_its_closed_warning_comes_back(auth_client, monkeypatch):
     # The original plan was a user-typed place that Google says is closed on this day.
-    _google(monkeypatch, [_place("hydepark", "Hyde Park Walk", closed_days=tuple(range(7)))])
+    _google(monkeypatch, [_place("hydepark", "Hyde Park Walk", closed_days=tuple(range(7)), **AT_SEEDED_PIN)])
     trip_id = _swap_trip(auth_client)
     activity_id = _seed_swap_activity(trip_id, swap_status="accepted", alternate_place_id="britishmuseum", place_id="britishmuseum")
 
@@ -250,7 +253,7 @@ def test_reverting_a_swap_checks_the_original_again_so_its_closed_warning_comes_
 
 def test_suggest_again_is_refused_and_the_suggestion_dropped_when_the_venue_is_closed_at_the_new_time(auth_client, monkeypatch):
     # Rejected for the morning, moved to the evening, then "Suggest again": the museum has shut by then.
-    _google(monkeypatch, [_place("britishmuseum", "British Museum")])
+    _google(monkeypatch, [_place("britishmuseum", "British Museum", **AT_SEEDED_PIN)])
     trip_id = _swap_trip(auth_client)
     activity_id = _seed_swap_activity(trip_id, swap_status="rejected", time_slot="19:00 - 21:00")
 
