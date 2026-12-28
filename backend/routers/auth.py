@@ -12,14 +12,14 @@ router = APIRouter(prefix="/api/auth", tags=["auth"])
 async def register(body: RegisterRequest, db: AsyncSession = Depends(get_db)):
     user = await auth_service.register_user(db, body.email, body.password)
     token = create_access_token(user.id, user.email)
-    return {"user": {"id": user.id, "email": user.email, "created_at": user.created_at}, "token": token}
+    return {"user": {"id": user.id, "email": user.email, "created_at": user.created_at, "is_admin": user.is_admin}, "token": token}
 
 
 @router.post("/login", response_model=AuthOut)
 async def login(body: LoginRequest, db: AsyncSession = Depends(get_db)):
     user = await auth_service.login_user(db, body.email, body.password)
     token = create_access_token(user.id, user.email)
-    return {"user": {"id": user.id, "email": user.email, "created_at": user.created_at}, "token": token}
+    return {"user": {"id": user.id, "email": user.email, "created_at": user.created_at, "is_admin": user.is_admin}, "token": token}
 
 
 @router.post("/logout", status_code=204)

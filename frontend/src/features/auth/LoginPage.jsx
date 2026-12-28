@@ -22,7 +22,7 @@ export default function LoginPage() {
     try {
       const data = await login(email, password)
       setUser(data.user)
-      navigate('/dashboard')
+      navigate(data.user.is_admin ? '/admin' : '/dashboard')
     } catch (err) {
       const status = err?.response?.status
       const detail = err?.response?.data?.detail

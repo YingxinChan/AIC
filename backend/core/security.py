@@ -53,4 +53,12 @@ async def get_current_user(
     user = await db.get(User, int(user_id))
     if not user:
         raise HTTPException(status_code=401, detail="Not authenticated")
-    return {"id": user.id, "email": user.email, "created_at":user.created_at, }
+    return {"id": user.id, "email": user.email, "created_at": user.created_at, "is_admin": user.is_admin}
+
+
+async def require_admin(current_user: dict = Depends(get_current_user)) -> dict:
+    """Use on every admin endpoint. The flag is read from the database on each request
+    (not from the token), so removing someone's access takes effect immediately."""
+    if not current_user["is_admin"]:
+        raise HTTPException(status_code=403, detail="Admin access required")
+    return current_user
